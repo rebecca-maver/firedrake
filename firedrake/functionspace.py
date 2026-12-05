@@ -15,9 +15,9 @@ from firedrake.petsc import PETSc
 
 import numbers
 
-
+# Controls which names are exported when doing `from firedrake import *`.
 __all__ = ("MixedFunctionSpace", "FunctionSpace",
-           "VectorFunctionSpace", "TensorFunctionSpace", "RestrictedFunctionSpace")
+           "VectorFunctionSpace", "TensorFunctionSpace", "RestrictedFunctionSpace", "Span")
 
 
 @PETSc.Log.EventDecorator()
@@ -353,3 +353,59 @@ def RestrictedFunctionSpace(function_space, boundary_set=frozenset(), name=None)
                                                    boundary_set=boundary_set,
                                                    name=name),
                       mesh)
+
+
+
+@PETSc.Log.EventDecorator("CreateFunctionSpace")
+def Span(function_space, W, name=None):
+    """Create a basis-defined subspace of a finite element space.
+
+    Parameters
+    ----------
+    function_space :
+        The original finite element function space.
+    W :
+        Matrix whose columns define the reduced basis in
+        the original finite element coordinates.
+    name :
+        An optional name for the reduced space.
+    """
+
+    if not isinstance(function_space, impl.WithGeometry):
+        raise TypeError(
+            "Expected a Firedrake function space."
+        )
+
+    if type(function_space.topological) is not impl.FunctionSpace:
+        raise NotImplementedError(
+            "Only ordinary, unmixed function spaces "
+            "are currently supported."
+        )
+
+    if function_space.comm.size != 1:
+        raise NotImplementedError(
+            "Parallel reduced spaces are not implemented."
+        )
+
+    if function_space.value_size != 1:
+        raise NotImplementedError(
+            "Only scalar reduced spaces are supported."
+        )
+
+    if function_space.parent is not None:
+        raise NotImplementedError(
+            "Indexed and component spaces are not supported."
+        )
+
+    mesh = function_space.mesh()
+
+    reduced_topological_space = impl.Span(
+        function_space.topological,
+        W,
+        name=name
+    )
+
+    return impl.WithGeometry(
+        reduced_topological_space,
+        mesh
+    )

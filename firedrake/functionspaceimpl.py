@@ -1920,6 +1920,120 @@ class RestrictedFunctionSpace(FunctionSpace):
     def collapse(self):
         return type(self)(self.function_space.collapse(), boundary_set=self.boundary_set)
 
+##########################################################################################
+######## ADDITION ########################################################################
+###########################################################################################
+
+class Span(FunctionSpace):
+    r"""A basis-defined subspace of an existing function space.
+
+    The columns of W represent functions in the original
+    finite element basis. The resulting function space is
+    the linear span of these functions.
+
+    The subspace inherits the finite element description
+    and mesh of the original function space, but has its
+    own independent coefficient representation.
+
+    This is an experimental implementation supporting
+    real-valued scalar spaces in serial.
+    """
+
+    def __init__(self, function_space, W, name=None):
+
+        # Retain the original topological function space.
+        self.function_space = function_space
+
+        # Initialise the inherited finite element information.
+        super().__init__(
+            function_space.mesh(),
+            function_space.ufl_element(),
+            name=name
+        )
+
+        # Store the basis transformation.
+        self.W = numpy.array(W, dtype=float, copy=True)
+
+        # Validate the basis transformation.
+        if self.W.ndim != 2:
+            raise ValueError("W must be a matrix.")
+
+        if self.W.shape[0] != function_space.dim():
+            raise ValueError(
+                "The number of rows in W must equal "
+                "the parent function space dimension."
+            )
+
+        if not 0 < self.W.shape[1] <= self.W.shape[0]:
+            raise ValueError("Invalid reduced dimension.")
+
+        if not numpy.all(numpy.isfinite(self.W)):
+            raise ValueError("W contains invalid values.")
+
+        if not numpy.allclose(
+            self.W.T @ self.W,
+            numpy.eye(self.W.shape[1])
+        ):
+            raise ValueError(
+                "The columns of W must be orthonormal."
+            )
+
+        # Prevent accidental modification of the basis.
+        self.W.setflags(write=False)
+
+        # Store the reduced dimension.
+        self._reduced_dim = self.W.shape[1]
+
+        # Distinguish this space symbolically.
+        self._label = f"span_{id(self)}"
+
+        self._ufl_function_space = ufl.FunctionSpace(
+            self.mesh().ufl_mesh(),
+            self.ufl_element(),
+            label=self._label # This would not work in parrallel
+        )
+
+    def dim(self):
+        """Return the number of independent reduced coefficients."""
+        return self._reduced_dim
+
+    def __eq__(self, other):
+        return self is other
+
+    def __ne__(self, other):
+        return not self.__eq__(other)
+
+    def __hash__(self):
+        return object.__hash__(self)
+
+    def __repr__(self):
+        return (
+            f"Span("
+            f"{self.function_space!r}, "
+            f"reduced_dim={self.dim()})"
+        )
+
+    def make_dat(self, *args, **kwargs):
+        raise NotImplementedError(
+            "Reduced coefficient storage is not implemented."
+        )
+
+    @property
+    def axes(self):
+        raise NotImplementedError(
+            "Reduced data axes are not implemented."
+        )
+
+    @property
+    def template_vec(self):
+        raise NotImplementedError(
+            "Reduced PETSc vectors are not implemented."
+        )
+
+    def collapse(self):
+        return self
+
+
 
 class MixedFunctionSpace(AbstractFunctionSpace):
     r"""A function space on a mixed finite element.
