@@ -399,13 +399,15 @@ def Span(function_space, W, name=None):
 
     mesh = function_space.mesh()
 
-    reduced_topological_space = impl.Span(
+    # Creates the internal span function space, which is a subclass of :class:`.FunctionSpace`.
+    span_topological_space = impl.Span(
         function_space.topological,
         W,
         name=name
     )
 
+    # Attaches the geometry to the internal span function space, which is a subclass of :class:`.WithGeometry`.
     return impl.WithGeometry(
-        reduced_topological_space,
+        span_topological_space,
         mesh
     )

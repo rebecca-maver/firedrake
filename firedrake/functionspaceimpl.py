@@ -1982,7 +1982,7 @@ class Span(FunctionSpace):
         self.W.setflags(write=False)
 
         # Store the reduced dimension.
-        self._reduced_dim = self.W.shape[1]
+        self._span_dim = self.W.shape[1]
 
         # Distinguish this space symbolically.
         self._label = f"span_{id(self)}"
@@ -1995,7 +1995,7 @@ class Span(FunctionSpace):
 
     def dim(self):
         """Return the number of independent reduced coefficients."""
-        return self._reduced_dim
+        return self._span_dim
 
     def __eq__(self, other):
         return self is other
@@ -2013,22 +2013,94 @@ class Span(FunctionSpace):
             f"reduced_dim={self.dim()})"
         )
 
-    def make_dat(self, *args, **kwargs):
+    @property
+    def plex_axes(self):
         raise NotImplementedError(
-            "Reduced coefficient storage is not implemented."
+            "Mesh-based Span axes are not implemented."
         )
 
     @property
+    def nodal_axes(self):
+        raise NotImplementedError(
+            "Nodal Span axes are not implemented."
+        )
+
+    @property
+    def dm_axes(self):
+        raise NotImplementedError(
+            "Mesh-based Span DM axes are not implemented."
+        )
+
+    @cached_property
     def axes(self):
-        raise NotImplementedError(
-            "Reduced data axes are not implemented."
+        """Data layout of the independent Span coefficients."""
+
+        # For scalar Span, we only require one organisation of the data, so we can return a single axis tree.
+        return op3.AxisTree(
+            self.coefficient_axis,
+            comm=self.comm
         )
 
-    @property
+    @cached_property
     def template_vec(self):
-        raise NotImplementedError(
-            "Reduced PETSc vectors are not implemented."
+        """PETSc vector template for the Span coefficients."""
+
+        return self.axes.template_vec(())
+
+    @cached_property
+    def coefficient_axis(self):
+        """Axis describing the independent Span coefficients."""
+
+        # A cached property calculate its value once and stores it on the object
+        # The basis is fixed, the coefficient axis does not need to change during the lifetime of Span.
+        return op3.Axis(
+            op3.AxisComponent(
+                self._span_dim,
+                None,
+                sf=op3.single_star_sf(
+                    self.comm,
+                    self._span_dim,
+                    root=0
+                )
+            ),
+            "dof"
         )
+
+    @cached_property
+    def _span_dm(self):
+        """PETSc DM for the independent Span coefficients."""
+        # Cached because we want each internal Span object to have its own persistent DM
+        # This does not support a lot of Firedrake features, like mesh refinement, interpolation etc
+        # More callbacks need to be implemented for Irksome support
+        # This creates a PETSc DM whose behaviour can be specificed programmatically
+        dm = PETSc.DMShell().create(
+            comm=self.comm
+        )
+
+        # PETSc will receive a vector containing three entires rather than eleven
+        dm.setGlobalVector(self.template_vec)
+
+        dm.setCreateMatrix(dmhooks.create_matrix)
+
+        return dm
+
+    @cached_property
+    def field_ises(self):
+        """Global indices of the single Span field."""
+
+        iset = PETSc.IS().createStride(
+            self.dim(),
+            first=0,
+            step=1,
+            comm=self.comm
+        )
+
+        return (iset,)
+
+    def _dm(self):
+        """Return the algebraic DM associated with this Span."""
+
+        return self._span_dm
 
     def collapse(self):
         return self

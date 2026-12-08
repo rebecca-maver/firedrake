@@ -21,7 +21,7 @@ from firedrake.ufl_expr import extract_domains
 from firedrake.bcs import DirichletBC, EquationBC, EquationBCSplit
 from firedrake.exceptions import MismatchingFunctionSpaceError
 from firedrake.matrix import MatrixBase, Matrix, ImplicitMatrix
-from firedrake.functionspaceimpl import is_mixed
+from firedrake.functionspaceimpl import is_mixed, Span
 from firedrake.interpolation import get_interpolator, get_runtime_tabulation_coordinates, SameMeshInterpolator
 from firedrake.pack import pack, modified_lgmaps
 from firedrake.petsc import PETSc, local_submat
@@ -32,7 +32,6 @@ from firedrake.utils import ScalarType, tuplify
 
 
 __all__ = "assemble",
-
 
 _FORM_CACHE_KEY = "firedrake.assemble.FormAssembler"
 """Entry used in form cache to try and reuse assemblers where possible."""
@@ -146,12 +145,197 @@ def assemble(expr, *args, **kwargs):
         if key in kwargs:
             assemble_kwargs[key] = kwargs.pop(key, None)
 
+    # This determines how the form should be assembled, and is used to cache the assembler for future calls.
+    # .assemble() performs the actual assembly, and may be called multiple times with different output tensors.
     return get_assembler(expr, *args, **kwargs).assemble(**assemble_kwargs)
+
+def _is_span(obj):
+    """Return whether an object belongs to a Span space."""
+
+    V = obj.function_space()
+
+    # isinstance(V, Span) would not give the correct result because both ordinary function spaces and Span are
+    # represented on the same geoemetry. Instead, we check whether the topological space of the function space is a Span.
+    return isinstance(V.topological, Span)
+
+def _ambient_space(V):
+    """Recover the ambient geometric space of a Span."""
+
+    return firedrake.functionspaceimpl.WithGeometry(
+        V.topological.function_space,
+        V.mesh()
+    )
+
+def _lower_span_arguments(form):
+    """
+    Replace Span arguments with ambient-space arguments.
+
+    V: reduced function space V_r
+    span: internal topolgical representatio of the Span
+    span.function_space: ambient topolgical function space
+    ambient_space: ambient geometric function space V_h
+    span.W: projection matrix W
+
+    After the for loop, we have a dictionary recording how Span arguments should be mapped to their ambient counterparts
+    e.g. replacements - {vr = vh, ur = uh}
+    Span arguments are now in the original FE space. We store the relationship between spaces in transformations = []
+    e.g. transformations = [W_test, W_trial]
+    """
+    # Dictionary stores pairs of symbolic UFL objects, mapping the original Span argument (test/trial function) to
+    #  reconstructed ambient argument.
+    replacements = {}
+    transformations = []
+
+    for argument in form.arguments():
+
+        # Retrieves the geometric function space associated with the argument
+        V = argument.function_space()
+
+        if _is_span(argument):
+
+            # Internal span object
+            span = V.topological
+
+            # This reattaches the original mesh geometry to the ambient topological space
+            # V.mesh() provides the original mesh geometry.
+            # WithGeometru combines thes to reconstruct the ordinary FE space
+            ambient_space = _ambient_space(V)
+
+            ambient_argument = argument.reconstruct(
+                function_space=ambient_space
+            )
+
+            # Constructs a dictionary mapping the Span argument to its ambient-space counterpart
+            replacements[argument] = ambient_argument
+
+            # This records the projection associated with each argument
+            # The information determines when to left/right project
+            transformations.append(span.W)
+
+        else:
+            # This describes when an test/trial argument does not need to be transformed
+            transformations.append(None)
+
+    # UFL replaces the specified arguments
+    # The test and trial aguments now belong to the ambient finite element space.
+    # We have not embedding coefficients etc, just described to the code that elements in a subspace also
+    # belong to the ambient space, and assigned labels to them.
+    ambient_form = ufl.replace(form, replacements)
+
+    return ambient_form, tuple(transformations)
+
+
+def _lower_span_coefficients(form):
+    """
+    Replace Span coefficients with ambient Functions.
+    Coordinate transformation so that the reduced function is expressed in N coordinates
+    For nonlinear residuals and Jacobians, we need the ability to embed the solution in the ambient space
+    so that the residuals can be evaluated using updated solution values. With linear problems just projection
+    at the assembly level suffices.
+    """
+
+    replacements = {}
+    coefficient_pairs = []
+
+    for coefficient in form.coefficients():
+
+        if not isinstance(coefficient, firedrake.Function):
+            continue
+
+        V = coefficient.function_space()
+
+        if _is_span(coefficient):
+
+            span = V.topological
+
+            # Recover the ambient geometric space.
+            ambient_space = _ambient_space(V)
+
+            # Allocate an ordinary ambient Function.
+            ambient_coefficient = firedrake.Function(
+                ambient_space
+            )
+
+            # Record the symbolic replacement.
+            replacements[coefficient] = ambient_coefficient
+
+            # Retain the original and ambient Functions.
+            coefficient_pairs.append(
+                (
+                    coefficient, # dimension r
+                    ambient_coefficient, # dimension N
+                    span.W # N x r
+                )
+            )
+
+    ambient_form = ufl.replace(form, replacements)
+
+    return ambient_form, tuple(coefficient_pairs)
+
+
+def _update_span_coefficients(coefficient_pairs):
+    """Embed current Span coefficients into ambient Functions."""
+
+    for coefficient, ambient_coefficient, W in coefficient_pairs:
+
+        # Read the independent Span coefficients.
+        # .dat accesses the underlying numerical data associated with the reduced function
+        with coefficient.dat.vec_ro as vec:
+
+            a = vec.getArray(
+                readonly=True
+            ).copy()
+
+        # Embed into the ambient finite element space.
+        # This takes place before every numerical assembly, so that a nonlinear functional
+        # is evaluated at every update
+        ambient_values = W @ a
+
+        # Update the ambient Function. We check dim(V_h) = size(Wa)
+        with ambient_coefficient.dat.vec_wo as vec:
+
+            if vec.getSize() != ambient_values.size:
+                raise ValueError(
+                    "Incorrect ambient coefficient size."
+                )
+
+            vec.getArray()[:] = ambient_values
 
 
 def get_form_assembler(form: ufl.form.Form | ufl.ZeroBaseForm | ufl.Interpolate | slate.TensorBase,
                        *args, **kwargs) -> "FormAssembler":
     """Construct the assembler for the rank of ``form``, forwarding the options it takes."""
+
+
+    has_span_arguments = any(
+        _is_span(argument)
+        for argument in form.arguments()
+    )
+
+    has_span_coefficients = (
+        isinstance(form, ufl.Form)
+        and any(
+            _is_span(coefficient)
+            for coefficient in form.coefficients()
+            if isinstance(coefficient, firedrake.Function)
+        )
+    )
+
+    if has_span_arguments or has_span_coefficients:
+
+        if not isinstance(form, ufl.Form):
+            raise NotImplementedError(
+                "Only ordinary UFL forms on Span are supported."
+            )
+
+        if args:
+            raise NotImplementedError(
+                "Positional Span assembly options are not supported."
+            )
+
+        return SpanAssembler(form, **kwargs)
+
+
     diagonal = kwargs.pop("diagonal", False)
     nargs = len(form.arguments())
     if nargs == 0:
@@ -172,7 +356,7 @@ def get_form_assembler(form: ufl.form.Form | ufl.ZeroBaseForm | ufl.Interpolate 
     else:
         raise ValueError(f'Expecting a 0-, 1-, or 2-form: got {form}')
 
-
+# Examines the form and returns the appropriate assembler. This is used to cache the assembler for future calls.
 def get_assembler(form, *args, **kwargs):
     """Create an assembler.
 
@@ -330,6 +514,289 @@ class AbstractFormAssembler(abc.ABC):
             Result of assembly: `float` for 0-forms, `firedrake.cofunction.Cofunction` or `firedrake.function.Function` for 1-forms, and `matrix.MatrixBase` for 2-forms.
 
         """
+
+###################################################################################################################################################
+###### ADDITION ###################################################################################################################################
+###############################################################################################################################################################################################################
+
+
+class SpanAssembler(AbstractFormAssembler):
+    """Assemble variational forms on basis-defined subspaces.
+
+    Assembly is performed on the ambient finite element
+    spaces, followed by the appropriate basis transformations.
+
+    Supports ordinary scalar, linear and bilinear UFL forms
+    for serial, real-valued Span spaces.
+    """
+
+    def __init__(self, form, **kwargs):
+
+        # This executes the constructor belonging to AbstractFormAssembler
+        # Consists of existing Firedrake attributed
+        super().__init__(
+            form, # Original span variational form
+            bcs=kwargs.get("bcs"),
+            form_compiler_parameters=kwargs.get(
+                "form_compiler_parameters"
+            ),
+            pyop3_compiler_parameters=kwargs.get(
+                "pyop3_compiler_parameters"
+            )
+        )
+
+        # Check for unsupported assembly options.
+        if self._bcs:
+            raise NotImplementedError(
+                "Boundary conditions on Span are not supported."
+            )
+
+        if kwargs.get("diagonal", False):
+            raise NotImplementedError(
+                "Diagonal Span assembly is not supported."
+            )
+
+        if kwargs.get("mat_type") not in (None, "aij"):
+            raise NotImplementedError(
+                "Only explicit Span assembly is supported."
+            )
+
+        if not kwargs.get("needs_zeroing", True):
+            raise NotImplementedError(
+                "Accumulating Span assembly is not supported."
+            )
+
+        if kwargs.get("weight", 1.0) != 1.0:
+            raise NotImplementedError(
+                "Weighted Span assembly is not supported."
+            )
+
+        if kwargs.get("access", op3.INC) != op3.INC:
+            raise NotImplementedError(
+                "Non-default Span assembly access is not supported."
+            )
+
+        # Construct the corresponding ambient form.
+
+        # Lower symbolic arguments.
+        (
+            ambient_form,
+            self._transformations
+        ) = _lower_span_arguments(form)
+
+        # Lower numerical coefficient functions.
+        (
+            self._ambient_form,
+            self._coefficient_pairs
+        ) = _lower_span_coefficients(ambient_form)
+
+        self._rank = len(form.arguments())
+
+        # Construct the ordinary Firedrake assembler.
+        ambient_kwargs = {
+            "form_compiler_parameters":
+                self._form_compiler_params,
+            "pyop3_compiler_parameters":
+                self._pyop3_compiler_parameters
+        }
+
+        if self._rank == 2:
+            ambient_kwargs["mat_type"] = "aij"
+
+        # Constructs the ordinary assembler for the ambient form
+        # This is used to perform the ordinary finite element assembly, which is then projected onto the subspace.
+        self._ambient_assembler = get_assembler(
+            self._ambient_form,
+            **ambient_kwargs
+        )
+
+
+    def allocate(self):
+        """Allocate storage for the assembled Span tensor."""
+
+        if self._rank == 0:
+                    return self._ambient_assembler.allocate()
+
+        shape = tuple(
+            argument.function_space().dim()
+            for argument in self._form.arguments()
+        )
+
+        if self._rank == 1:
+
+            test, = self._form.arguments()
+
+            # Constructs the output using the dual of the original test space
+            return firedrake.Cofunction(
+                test.function_space().dual()
+            )
+
+
+        elif self._rank == 2:
+
+            # Create a dense PETSc matrix.
+            petscmat = PETSc.Mat().createDense(
+                size=shape,
+                comm=self._form.arguments()[0]
+                    .function_space().comm
+            )
+
+            petscmat.setUp()
+            petscmat.zeroEntries()
+            petscmat.assemble()
+
+            # Wrap it in a native Firedrake matrix.
+            return Matrix(
+                self._form,
+                petscmat,
+                bcs=self._bcs,
+                fc_params=self._form_compiler_params
+            )
+
+        else:
+
+            raise NotImplementedError(
+                "Unsupported Span form rank."
+            )
+
+
+
+    def assemble(self, tensor=None, current_state=None):
+        """Assemble and transform the ambient tensor."""
+        # The nonlinear solver updates the solution Function
+        # before invoking this assembler.
+        #
+        # current_state is accepted for compatibility with
+        # the nonlinear solver. Boundary conditions are not
+        # currently supported.
+
+
+        # Update the physical representations of all
+        # Span coefficient functions.
+        _update_span_coefficients(
+            self._coefficient_pairs
+        )
+
+        # Scalar functionals require no output transformation.
+        if self._rank == 0:
+            return self._ambient_assembler.assemble(
+                tensor=tensor
+            )
+
+        # Allocate the output tensor if necessary.
+        if tensor is None:
+            tensor = self.allocate()
+
+        # Assemble the ambient linear or bilinear form.
+        ambient_tensor = self._ambient_assembler.assemble()
+
+
+        # Linear form assembly
+        if self._rank == 1:
+
+            W_test, = self._transformations
+
+            # Extract the ambient residual.
+            with ambient_tensor.dat.vec_ro as vec:
+                b = vec.getArray(readonly=True).copy()
+
+            # Restrict the residual to the Span dual space.
+            if W_test is not None:
+                result = W_test.T @ b
+            else:
+                result = b
+
+            # Check the output tensor.
+            if not isinstance(tensor, firedrake.Cofunction):
+                raise TypeError(
+                    "Expected a Firedrake Cofunction."
+                )
+
+            test, = self._form.arguments()
+
+            expected_space = test.function_space().dual()
+
+            if tensor.function_space() != expected_space:
+                raise ValueError(
+                    "Incorrect Span cofunction space."
+                )
+
+            # Store the projected residual.
+            with tensor.dat.vec as vec:
+
+                if vec.getSize() != result.size:
+                    raise ValueError(
+                        "Incorrect Span vector size."
+                    )
+
+                vec.getArray()[:] = result
+
+        # -----------------------------------------
+        # 4. Bilinear form assembly
+        # -----------------------------------------
+
+        elif self._rank == 2:
+
+            W_test, W_trial = self._transformations
+
+            # Extract the ambient matrix.
+            dense = ambient_tensor.petscmat.convert("dense")
+
+            try:
+                A = dense.getDenseArray().copy()
+            finally:
+                dense.destroy()
+
+            # Apply the basis transformations.
+            if W_test is not None:
+                A = W_test.T @ A
+
+            if W_trial is not None:
+                A = A @ W_trial
+
+            result = A
+
+            # Check the output tensor.
+            if not isinstance(tensor, Matrix):
+                raise TypeError(
+                    "Expected a Firedrake Matrix."
+                )
+
+            petscmat = tensor.petscmat
+
+            if petscmat.getSize() != result.shape:
+                raise ValueError(
+                    "Incorrect Span matrix shape."
+                )
+
+            if tensor.arguments() != self._form.arguments():
+                raise ValueError(
+                    "Incorrect Span matrix argument spaces."
+                )
+
+            rows = numpy.arange(
+                result.shape[0],
+                dtype=PETSc.IntType
+            )
+
+            cols = numpy.arange(
+                result.shape[1],
+                dtype=PETSc.IntType
+            )
+
+            # Store the projected matrix.
+            petscmat.setValues(rows, cols, result)
+            petscmat.assemble()
+
+        else:
+
+            raise NotImplementedError(
+                "Unsupported Span form rank."
+            )
+
+        return tensor
+
+
 
 
 def _can_fuse_operator(operator: ufl.core.base_form_operator.BaseFormOperator,

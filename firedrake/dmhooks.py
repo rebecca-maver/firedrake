@@ -53,6 +53,23 @@ def get_function_space(dm):
     :arg dm: The DM to get the function space from.
     :raises RuntimeError: if no function space was found.
     """
+
+    span_ref = dm.getAttr("__span_space_ref__")
+
+    if span_ref is not None:
+
+        V = span_ref() # Retreives the original object from the weak reference
+
+        if V is None:
+            raise RuntimeError(
+                "The Span associated with this DM "
+                "no longer exists."
+            )
+
+        return V
+
+
+    # Extracts information describing th function spcae, then reconstructs it
     info = dm.getAttr("__fs_info__")
     meshref_tuple, element, indices, (name, names), boundary_sets, labels = info
     if len(meshref_tuple) == 1:
@@ -84,6 +101,20 @@ def set_function_space(dm, V):
        This stores the information necessary to make a function space given a DM.
 
     """
+
+
+    from firedrake.functionspaceimpl import Span
+
+    # Weak reference to the geometric span object
+    if isinstance(V.topological, Span):
+
+        dm.setAttr(
+            "__span_space_ref__",
+            weakref.ref(V)
+        )
+
+        return
+
     indices = []
     names = []
     while V.parent is not None:
