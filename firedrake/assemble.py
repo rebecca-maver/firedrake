@@ -21,7 +21,7 @@ from firedrake.ufl_expr import extract_domains
 from firedrake.bcs import DirichletBC, EquationBC, EquationBCSplit
 from firedrake.exceptions import MismatchingFunctionSpaceError
 from firedrake.matrix import MatrixBase, Matrix, ImplicitMatrix
-from firedrake.functionspaceimpl import is_mixed, Span
+from firedrake.functionspaceimpl import is_mixed, ReducedFunctionSpace
 from firedrake.interpolation import get_interpolator, get_runtime_tabulation_coordinates, SameMeshInterpolator
 from firedrake.pack import pack, modified_lgmaps
 from firedrake.petsc import PETSc, local_submat
@@ -149,39 +149,39 @@ def assemble(expr, *args, **kwargs):
     # .assemble() performs the actual assembly, and may be called multiple times with different output tensors.
     return get_assembler(expr, *args, **kwargs).assemble(**assemble_kwargs)
 
-def _is_span(obj):
-    """Return whether an object belongs to a Span space."""
+def _is_reduced_space(obj):
+    """Return whether an object belongs to a reduced function space."""
 
     V = obj.function_space()
 
-    # isinstance(V, Span) would not give the correct result because both ordinary function spaces and Span are
-    # represented on the same geoemetry. Instead, we check whether the topological space of the function space is a Span.
-    return isinstance(V.topological, Span)
+    # Both ordinary and reduced function spaces share the same geometry, so
+    # inspect the topological space to identify reduced spaces.
+    return isinstance(V.topological, ReducedFunctionSpace)
 
 def _ambient_space(V):
-    """Recover the ambient geometric space of a Span."""
+    """Recover the ambient geometric space of a ReducedFunctionSpace."""
 
     return firedrake.functionspaceimpl.WithGeometry(
         V.topological.function_space,
         V.mesh()
     )
 
-def _lower_span_arguments(form):
+def _lower_reduced_arguments(form):
     """
-    Replace Span arguments with ambient-space arguments.
+    Replace ReducedFunctionSpace arguments with ambient-space arguments.
 
     V: reduced function space V_r
-    span: internal topolgical representatio of the Span
-    span.function_space: ambient topolgical function space
+    reduced: internal topological representation of the reduced function space
+    reduced.function_space: ambient topological function space
     ambient_space: ambient geometric function space V_h
-    span.W: projection matrix W
+    reduced.W: projection matrix W
 
-    After the for loop, we have a dictionary recording how Span arguments should be mapped to their ambient counterparts
+    After the for loop, we have a dictionary recording how ReducedFunctionSpace arguments should be mapped to their ambient counterparts
     e.g. replacements - {vr = vh, ur = uh}
-    Span arguments are now in the original FE space. We store the relationship between spaces in transformations = []
+    ReducedFunctionSpace arguments are now in the original FE space. We store the relationship between spaces in transformations = []
     e.g. transformations = [W_test, W_trial]
     """
-    # Dictionary stores pairs of symbolic UFL objects, mapping the original Span argument (test/trial function) to
+    # Dictionary stores pairs of symbolic UFL objects, mapping the original ReducedFunctionSpace argument (test/trial function) to
     #  reconstructed ambient argument.
     replacements = {}
     transformations = []
@@ -191,10 +191,10 @@ def _lower_span_arguments(form):
         # Retrieves the geometric function space associated with the argument
         V = argument.function_space()
 
-        if _is_span(argument):
+        if _is_reduced_space(argument):
 
-            # Internal span object
-            span = V.topological
+            # Internal reduced-space object
+            reduced = V.topological
 
             # This reattaches the original mesh geometry to the ambient topological space
             # V.mesh() provides the original mesh geometry.
@@ -205,12 +205,12 @@ def _lower_span_arguments(form):
                 function_space=ambient_space
             )
 
-            # Constructs a dictionary mapping the Span argument to its ambient-space counterpart
+            # Constructs a dictionary mapping the ReducedFunctionSpace argument to its ambient-space counterpart
             replacements[argument] = ambient_argument
 
             # This records the projection associated with each argument
             # The information determines when to left/right project
-            transformations.append(span.W)
+            transformations.append(reduced.W)
 
         else:
             # This describes when an test/trial argument does not need to be transformed
@@ -225,9 +225,9 @@ def _lower_span_arguments(form):
     return ambient_form, tuple(transformations)
 
 
-def _lower_span_coefficients(form):
+def _lower_reduced_coefficients(form):
     """
-    Replace Span coefficients with ambient Functions.
+    Replace ReducedFunctionSpace coefficients with ambient Functions.
     Coordinate transformation so that the reduced function is expressed in N coordinates
     For nonlinear residuals and Jacobians, we need the ability to embed the solution in the ambient space
     so that the residuals can be evaluated using updated solution values. With linear problems just projection
@@ -244,9 +244,9 @@ def _lower_span_coefficients(form):
 
         V = coefficient.function_space()
 
-        if _is_span(coefficient):
+        if _is_reduced_space(coefficient):
 
-            span = V.topological
+            reduced = V.topological
 
             # Recover the ambient geometric space.
             ambient_space = _ambient_space(V)
@@ -264,7 +264,7 @@ def _lower_span_coefficients(form):
                 (
                     coefficient, # dimension r
                     ambient_coefficient, # dimension N
-                    span.W # N x r
+                    reduced.W # N x r
                 )
             )
 
@@ -273,12 +273,12 @@ def _lower_span_coefficients(form):
     return ambient_form, tuple(coefficient_pairs)
 
 
-def _update_span_coefficients(coefficient_pairs):
-    """Embed current Span coefficients into ambient Functions."""
+def _update_reduced_coefficients(coefficient_pairs):
+    """Embed current ReducedFunctionSpace coefficients into ambient Functions."""
 
     for coefficient, ambient_coefficient, W in coefficient_pairs:
 
-        # Read the independent Span coefficients.
+        # Read the independent ReducedFunctionSpace coefficients.
         # .dat accesses the underlying numerical data associated with the reduced function
         with coefficient.dat.vec_ro as vec:
 
@@ -307,33 +307,33 @@ def get_form_assembler(form: ufl.form.Form | ufl.ZeroBaseForm | ufl.Interpolate 
     """Construct the assembler for the rank of ``form``, forwarding the options it takes."""
 
 
-    has_span_arguments = any(
-        _is_span(argument)
+    has_reduced_arguments = any(
+        _is_reduced_space(argument)
         for argument in form.arguments()
     )
 
-    has_span_coefficients = (
+    has_reduced_coefficients = (
         isinstance(form, ufl.Form)
         and any(
-            _is_span(coefficient)
+            _is_reduced_space(coefficient)
             for coefficient in form.coefficients()
             if isinstance(coefficient, firedrake.Function)
         )
     )
 
-    if has_span_arguments or has_span_coefficients:
+    if has_reduced_arguments or has_reduced_coefficients:
 
         if not isinstance(form, ufl.Form):
             raise NotImplementedError(
-                "Only ordinary UFL forms on Span are supported."
+                "Only ordinary UFL forms on ReducedFunctionSpace are supported."
             )
 
         if args:
             raise NotImplementedError(
-                "Positional Span assembly options are not supported."
+                "Positional ReducedFunctionSpace assembly options are not supported."
             )
 
-        return SpanAssembler(form, **kwargs)
+        return ReducedAssembler(form, **kwargs)
 
 
     diagonal = kwargs.pop("diagonal", False)
@@ -520,22 +520,22 @@ class AbstractFormAssembler(abc.ABC):
 ###############################################################################################################################################################################################################
 
 
-class SpanAssembler(AbstractFormAssembler):
+class ReducedAssembler(AbstractFormAssembler):
     """Assemble variational forms on basis-defined subspaces.
 
     Assembly is performed on the ambient finite element
     spaces, followed by the appropriate basis transformations.
 
     Supports ordinary scalar, linear and bilinear UFL forms
-    for serial, real-valued Span spaces.
+    for serial, real-valued reduced function spaces.
     """
 
     def __init__(self, form, **kwargs):
 
         # This executes the constructor belonging to AbstractFormAssembler
-        # Consists of existing Firedrake attributed
+        # Consists of existing Firedrake attributes
         super().__init__(
-            form, # Original span variational form
+            form, # Original reduced variational form
             bcs=kwargs.get("bcs"),
             form_compiler_parameters=kwargs.get(
                 "form_compiler_parameters"
@@ -548,33 +548,24 @@ class SpanAssembler(AbstractFormAssembler):
         # Check for unsupported assembly options.
         if self._bcs:
             raise NotImplementedError(
-                "Boundary conditions on Span are not supported."
+                "Boundary conditions on ReducedFunctionSpace are not supported."
             )
 
         if kwargs.get("diagonal", False):
             raise NotImplementedError(
-                "Diagonal Span assembly is not supported."
+                "Diagonal ReducedFunctionSpace assembly is not supported."
             )
 
         if kwargs.get("mat_type") not in (None, "aij"):
             raise NotImplementedError(
-                "Only explicit Span assembly is supported."
+                "Only explicit ReducedFunctionSpace assembly is supported."
             )
 
-        if not kwargs.get("needs_zeroing", True):
-            raise NotImplementedError(
-                "Accumulating Span assembly is not supported."
-            )
-
-        if kwargs.get("weight", 1.0) != 1.0:
-            raise NotImplementedError(
-                "Weighted Span assembly is not supported."
-            )
-
-        if kwargs.get("access", op3.INC) != op3.INC:
-            raise NotImplementedError(
-                "Non-default Span assembly access is not supported."
-            )
+        # These options affect numerical assembly, so retain them for the
+        # assemble call instead of rejecting them while constructing the assembler.
+        self._needs_zeroing = kwargs.get("needs_zeroing", True)
+        self._weight = kwargs.get("weight", 1.0)
+        self._access = kwargs.get("access", op3.INC)
 
         # Construct the corresponding ambient form.
 
@@ -582,13 +573,13 @@ class SpanAssembler(AbstractFormAssembler):
         (
             ambient_form,
             self._transformations
-        ) = _lower_span_arguments(form)
+        ) = _lower_reduced_arguments(form)
 
         # Lower numerical coefficient functions.
         (
             self._ambient_form,
             self._coefficient_pairs
-        ) = _lower_span_coefficients(ambient_form)
+        ) = _lower_reduced_coefficients(ambient_form)
 
         self._rank = len(form.arguments())
 
@@ -612,7 +603,7 @@ class SpanAssembler(AbstractFormAssembler):
 
 
     def allocate(self):
-        """Allocate storage for the assembled Span tensor."""
+        """Allocate storage for the assembled ReducedFunctionSpace tensor."""
 
         if self._rank == 0:
                     return self._ambient_assembler.allocate()
@@ -656,24 +647,45 @@ class SpanAssembler(AbstractFormAssembler):
         else:
 
             raise NotImplementedError(
-                "Unsupported Span form rank."
+                "Unsupported ReducedFunctionSpace form rank."
             )
 
 
 
-    def assemble(self, tensor=None, current_state=None):
+    def assemble(self, tensor=None, current_state=None, *,
+                 needs_zeroing: bool | None = None,
+                 weight: float | None = None,
+                 access: op3.constants.Intent | None = None):
         """Assemble and transform the ambient tensor."""
-        # The nonlinear solver updates the solution Function
-        # before invoking this assembler.
+        # The nonlinear solver updates the solution Function before invoking this assembler.
         #
-        # current_state is accepted for compatibility with
-        # the nonlinear solver. Boundary conditions are not
-        # currently supported.
+        # current_state is accepted for compatibility with the nonlinear solver.
+        # Boundary conditions are not currently supported.
 
+        needs_zeroing = (
+            self._needs_zeroing if needs_zeroing is None else needs_zeroing
+        )
+        weight = self._weight if weight is None else weight
+        access = self._access if access is None else access
+
+        if not needs_zeroing:
+            raise NotImplementedError(
+                "Accumulating ReducedFunctionSpace assembly is not supported."
+            )
+
+        if weight != 1.0:
+            raise NotImplementedError(
+                "Weighted ReducedFunctionSpace assembly is not supported."
+            )
+
+        if access != op3.INC:
+            raise NotImplementedError(
+                "Non-default ReducedFunctionSpace assembly access is not supported."
+            )
 
         # Update the physical representations of all
-        # Span coefficient functions.
-        _update_span_coefficients(
+        # ReducedFunctionSpace coefficient functions.
+        _update_reduced_coefficients(
             self._coefficient_pairs
         )
 
@@ -700,7 +712,7 @@ class SpanAssembler(AbstractFormAssembler):
             with ambient_tensor.dat.vec_ro as vec:
                 b = vec.getArray(readonly=True).copy()
 
-            # Restrict the residual to the Span dual space.
+            # Restrict the residual to the ReducedFunctionSpace dual space.
             if W_test is not None:
                 result = W_test.T @ b
             else:
@@ -718,7 +730,7 @@ class SpanAssembler(AbstractFormAssembler):
 
             if tensor.function_space() != expected_space:
                 raise ValueError(
-                    "Incorrect Span cofunction space."
+                    "Incorrect ReducedFunctionSpace cofunction space."
                 )
 
             # Store the projected residual.
@@ -726,14 +738,13 @@ class SpanAssembler(AbstractFormAssembler):
 
                 if vec.getSize() != result.size:
                     raise ValueError(
-                        "Incorrect Span vector size."
+                        "Incorrect ReducedFunctionSpace vector size."
                     )
 
                 vec.getArray()[:] = result
 
-        # -----------------------------------------
-        # 4. Bilinear form assembly
-        # -----------------------------------------
+
+        #Bilinear form assembly
 
         elif self._rank == 2:
 
@@ -766,12 +777,12 @@ class SpanAssembler(AbstractFormAssembler):
 
             if petscmat.getSize() != result.shape:
                 raise ValueError(
-                    "Incorrect Span matrix shape."
+                    "Incorrect ReducedFunctionSpace matrix shape."
                 )
 
             if tensor.arguments() != self._form.arguments():
                 raise ValueError(
-                    "Incorrect Span matrix argument spaces."
+                    "Incorrect ReducedFunctionSpace matrix argument spaces."
                 )
 
             rows = numpy.arange(
@@ -791,7 +802,7 @@ class SpanAssembler(AbstractFormAssembler):
         else:
 
             raise NotImplementedError(
-                "Unsupported Span form rank."
+                "Unsupported ReducedFunctionSpace form rank."
             )
 
         return tensor

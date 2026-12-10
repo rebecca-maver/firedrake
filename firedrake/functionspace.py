@@ -17,7 +17,7 @@ import numbers
 
 # Controls which names are exported when doing `from firedrake import *`.
 __all__ = ("MixedFunctionSpace", "FunctionSpace",
-           "VectorFunctionSpace", "TensorFunctionSpace", "RestrictedFunctionSpace", "Span")
+           "VectorFunctionSpace", "TensorFunctionSpace", "RestrictedFunctionSpace", "ReducedFunctionSpace")
 
 
 @PETSc.Log.EventDecorator()
@@ -357,7 +357,7 @@ def RestrictedFunctionSpace(function_space, boundary_set=frozenset(), name=None)
 
 
 @PETSc.Log.EventDecorator("CreateFunctionSpace")
-def Span(function_space, W, name=None):
+def ReducedFunctionSpace(function_space, W, name=None):
     """Create a basis-defined subspace of a finite element space.
 
     Parameters
@@ -397,17 +397,23 @@ def Span(function_space, W, name=None):
             "Indexed and component spaces are not supported."
         )
 
+    if function_space.value_shape != ():
+        raise NotImplementedError(
+            "ReducedFunctionSpace currently supports only scalar-valued "
+            "ambient function spaces."
+        )
+
     mesh = function_space.mesh()
 
-    # Creates the internal span function space, which is a subclass of :class:`.FunctionSpace`.
-    span_topological_space = impl.Span(
+    # Creates the internal reduced function space, which is a subclass of :class:`.FunctionSpace`.
+    reduced_topological_space = impl.ReducedFunctionSpace(
         function_space.topological,
         W,
         name=name
     )
 
-    # Attaches the geometry to the internal span function space, which is a subclass of :class:`.WithGeometry`.
+    # Attaches the geometry to the internal reduced function space, which is a subclass of :class:`.WithGeometry`.
     return impl.WithGeometry(
-        span_topological_space,
+        reduced_topological_space,
         mesh
     )

@@ -1924,7 +1924,7 @@ class RestrictedFunctionSpace(FunctionSpace):
 ######## ADDITION ########################################################################
 ###########################################################################################
 
-class Span(FunctionSpace):
+class ReducedFunctionSpace(FunctionSpace):
     r"""A basis-defined subspace of an existing function space.
 
     The columns of W represent functions in the original
@@ -1982,10 +1982,10 @@ class Span(FunctionSpace):
         self.W.setflags(write=False)
 
         # Store the reduced dimension.
-        self._span_dim = self.W.shape[1]
+        self._reduced_dim = self.W.shape[1]
 
         # Distinguish this space symbolically.
-        self._label = f"span_{id(self)}"
+        self._label = f"reduced_{id(self)}"
 
         self._ufl_function_space = ufl.FunctionSpace(
             self.mesh().ufl_mesh(),
@@ -1995,7 +1995,7 @@ class Span(FunctionSpace):
 
     def dim(self):
         """Return the number of independent reduced coefficients."""
-        return self._span_dim
+        return self._reduced_dim
 
     def __eq__(self, other):
         return self is other
@@ -2008,7 +2008,7 @@ class Span(FunctionSpace):
 
     def __repr__(self):
         return (
-            f"Span("
+            f"ReducedFunctionSpace("
             f"{self.function_space!r}, "
             f"reduced_dim={self.dim()})"
         )
@@ -2016,26 +2016,26 @@ class Span(FunctionSpace):
     @property
     def plex_axes(self):
         raise NotImplementedError(
-            "Mesh-based Span axes are not implemented."
+            "Mesh-based ReducedFunctionSpace axes are not implemented."
         )
 
     @property
     def nodal_axes(self):
         raise NotImplementedError(
-            "Nodal Span axes are not implemented."
+            "Nodal ReducedFunctionSpace axes are not implemented."
         )
 
     @property
     def dm_axes(self):
         raise NotImplementedError(
-            "Mesh-based Span DM axes are not implemented."
+            "Mesh-based ReducedFunctionSpace DM axes are not implemented."
         )
 
     @cached_property
     def axes(self):
-        """Data layout of the independent Span coefficients."""
+        """Data layout of the independent ReducedFunctionSpace coefficients."""
 
-        # For scalar Span, we only require one organisation of the data, so we can return a single axis tree.
+        # For scalar ReducedFunctionSpace, we only require one organisation of the data, so we can return a single axis tree.
         return op3.AxisTree(
             self.coefficient_axis,
             comm=self.comm
@@ -2043,23 +2043,23 @@ class Span(FunctionSpace):
 
     @cached_property
     def template_vec(self):
-        """PETSc vector template for the Span coefficients."""
+        """PETSc vector template for the ReducedFunctionSpace coefficients."""
 
         return self.axes.template_vec(())
 
     @cached_property
     def coefficient_axis(self):
-        """Axis describing the independent Span coefficients."""
+        """Axis describing the independent ReducedFunctionSpace coefficients."""
 
         # A cached property calculate its value once and stores it on the object
-        # The basis is fixed, the coefficient axis does not need to change during the lifetime of Span.
+        # The basis is fixed, the coefficient axis does not need to change during the lifetime of ReducedFunctionSpace.
         return op3.Axis(
             op3.AxisComponent(
-                self._span_dim,
+                self._reduced_dim,
                 None,
                 sf=op3.single_star_sf(
                     self.comm,
-                    self._span_dim,
+                    self._reduced_dim,
                     root=0
                 )
             ),
@@ -2067,9 +2067,9 @@ class Span(FunctionSpace):
         )
 
     @cached_property
-    def _span_dm(self):
-        """PETSc DM for the independent Span coefficients."""
-        # Cached because we want each internal Span object to have its own persistent DM
+    def _reduced_dm(self):
+        """PETSc DM for the independent ReducedFunctionSpace coefficients."""
+        # Cached because we want each internal ReducedFunctionSpace object to have its own persistent DM
         # This does not support a lot of Firedrake features, like mesh refinement, interpolation etc
         # More callbacks need to be implemented for Irksome support
         # This creates a PETSc DM whose behaviour can be specificed programmatically
@@ -2086,7 +2086,7 @@ class Span(FunctionSpace):
 
     @cached_property
     def field_ises(self):
-        """Global indices of the single Span field."""
+        """Global indices of the single ReducedFunctionSpace field."""
 
         iset = PETSc.IS().createStride(
             self.dim(),
@@ -2098,9 +2098,9 @@ class Span(FunctionSpace):
         return (iset,)
 
     def _dm(self):
-        """Return the algebraic DM associated with this Span."""
+        """Return the algebraic DM associated with this ReducedFunctionSpace."""
 
-        return self._span_dm
+        return self._reduced_dm
 
     def collapse(self):
         return self

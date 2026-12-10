@@ -78,7 +78,7 @@ from firedrake.function import (  # noqa: F401
 )
 from firedrake.functionspace import (  # noqa: F401
     MixedFunctionSpace, FunctionSpace, VectorFunctionSpace,
-    TensorFunctionSpace, RestrictedFunctionSpace
+    TensorFunctionSpace, RestrictedFunctionSpace, ReducedFunctionSpace
 )
 from firedrake.interpolation import (  # noqa: F401
     interpolate, Interpolate, get_interpolator
