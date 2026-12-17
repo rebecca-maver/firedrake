@@ -623,6 +623,30 @@ class WithGeometryBase:
         if len(kwargs) > 0 or element.cell != cell:
             element = element.reconstruct(cell=cell, **kwargs)
 
+        # Reduced spaces need their basis matrix as well as the ambient
+        # finite element space when they are reconstructed. The generic
+        # factory below creates an ordinary FunctionSpace and would discard W.
+        if isinstance(V_parent.topological, ReducedFunctionSpace):
+            reduced_topological = V_parent.topological
+            ambient_space = WithGeometry(
+                reduced_topological.function_space,
+                V_parent.mesh(),
+            )
+            reconstructed_ambient = ambient_space.reconstruct(
+                mesh=mesh,
+                element=element,
+                name=name,
+                **kwargs,
+            )
+            from firedrake.functionspace import (
+                ReducedFunctionSpace as make_reduced_space,
+            )
+            return make_reduced_space(
+                reconstructed_ambient,
+                reduced_topological.W,
+                name=name,
+            )
+
         # Reconstruct the parent space
         V = type(self).make_function_space(mesh, element, name=name)
 
@@ -1924,6 +1948,96 @@ class RestrictedFunctionSpace(FunctionSpace):
 ######## ADDITION ########################################################################
 ###########################################################################################
 
+def _as_petsc_basis_matrix(W, function_space):
+    """Copy a PETSc basis matrix or convert a NumPy basis to PETSc."""
+    comm = function_space.comm
+    if isinstance(W, PETSc.Mat):
+        matrix = W.copy()
+        if matrix.getComm().getSize() != comm.size:
+            matrix.destroy()
+            raise ValueError("W must use the function space communicator.")
+        matrix.convert("dense")
+        return matrix
+
+    values = numpy.asarray(W, dtype=float)
+    if values.ndim != 2:
+        raise ValueError("W must be a matrix.")
+    if values.shape[0] != function_space.dim():
+        raise ValueError(
+            "The number of rows in W must equal "
+            "the parent function space dimension."
+        )
+    if values.shape[1] == 0:
+        raise ValueError("Invalid reduced dimension.")
+
+    ambient_vec = function_space.template_vec
+    local_rows = ambient_vec.getLocalSize()
+    local_columns = values.shape[1] if comm.rank == 0 else 0
+    matrix = PETSc.Mat().createDense(
+        size=((local_rows, values.shape[0]),
+              (local_columns, values.shape[1])),
+        comm=comm,
+    )
+    matrix.setUp()
+    row_start, row_end = matrix.getOwnershipRange()
+    rows = numpy.arange(row_start, row_end, dtype=PETSc.IntType)
+    cols = numpy.arange(values.shape[1], dtype=PETSc.IntType)
+    matrix.setValues(rows, cols, values[row_start:row_end, :])
+    matrix.assemble()
+    return matrix
+
+def check_homogeneous_basis(V, W, bc, atol=1.0e-12):
+    from firedrake.bcs import DirichletBC
+    from firedrake.function import Function
+
+    """Check that every column of W satisfies a homogeneous BC."""
+    if not isinstance(bc, DirichletBC):
+        raise TypeError("Expected a DirichletBC.")
+    if bc.function_space() != V:
+        raise ValueError(
+            "Boundary condition must be defined on the ambient space."
+        )
+    if bc.function_arg != 0:
+        raise NotImplementedError(
+            "Only homogeneous Dirichlet conditions are supported."
+        )
+    mode = Function(V)
+    constrained_mode = Function(V)
+    e = W.createVecRight()
+    r = W.getSize()[1]
+    try:
+        for j in range(r):
+            # Construct the j-th canonical reduced vector.
+            e.set(0)
+            start, end = e.getOwnershipRange()
+            if start <= j < end:
+                e.setValue(j, 1.0)
+            e.assemble()
+            # Reconstruct the j-th reduced basis function.
+            with mode.dat.vec_wo as vec:
+                W.mult(e, vec)
+            # Apply the homogeneous boundary condition to a copy.
+            constrained_mode.assign(mode)
+            bc.apply(constrained_mode)
+            # Calculate the difference.
+            with mode.dat.vec_ro as original:
+                with constrained_mode.dat.vec_ro as constrained:
+                    difference = original.copy()
+                    try:
+                        difference.axpy(-1.0, constrained)
+                        error = difference.norm(PETSc.NormType.NORM_INFINITY)
+                    finally:
+                        difference.destroy()
+            if error > atol:
+                raise ValueError(
+                    f"Basis column {j} does not satisfy "
+                    f"the homogeneous Dirichlet condition. "
+                    f"Boundary error: {error}"
+                )
+    finally:
+        e.destroy()
+    return True
+
 class ReducedFunctionSpace(FunctionSpace):
     r"""A basis-defined subspace of an existing function space.
 
@@ -1935,8 +2049,8 @@ class ReducedFunctionSpace(FunctionSpace):
     and mesh of the original function space, but has its
     own independent coefficient representation.
 
-    This is an experimental implementation supporting
-    real-valued scalar spaces in serial.
+    This is an experimental implementation supporting real-valued scalar
+    spaces when the reduced columns are owned by a single MPI rank.
     """
 
     def __init__(self, function_space, W, name=None):
@@ -1951,46 +2065,81 @@ class ReducedFunctionSpace(FunctionSpace):
             name=name
         )
 
-        # Store the basis transformation.
-        self.W = numpy.array(W, dtype=float, copy=True)
+        # Store a PETSc copy of the basis transformation. NumPy input is
+        # converted here for compatibility with existing callers and tests.
+        self.W = _as_petsc_basis_matrix(W, function_space)
 
-        # Validate the basis transformation.
-        if self.W.ndim != 2:
-            raise ValueError("W must be a matrix.")
-
-        if self.W.shape[0] != function_space.dim():
+        rows, columns = self.W.getSize()
+        if rows != function_space.dim():
             raise ValueError(
                 "The number of rows in W must equal "
                 "the parent function space dimension."
             )
 
-        if not 0 < self.W.shape[1] <= self.W.shape[0]:
+        if not 0 < columns <= rows:
             raise ValueError("Invalid reduced dimension.")
 
-        if not numpy.all(numpy.isfinite(self.W)):
-            raise ValueError("W contains invalid values.")
-
-        if not numpy.allclose(
-            self.W.T @ self.W,
-            numpy.eye(self.W.shape[1])
-        ):
+        ambient_vec = function_space.template_vec
+        local_row_layout_matches = (
+            self.W.getLocalSize()[0] == ambient_vec.getLocalSize()
+            and self.W.getOwnershipRange() == ambient_vec.getOwnershipRange()
+        )
+        if not all(self.comm.allgather(local_row_layout_matches)):
             raise ValueError(
-                "The columns of W must be orthonormal."
+                "The row layout of W must match the ambient function space."
             )
 
-        # Prevent accidental modification of the basis.
-        self.W.setflags(write=False)
+        local_column_sizes = self.comm.allgather(self.W.getLocalSize()[1])
+        column_owners = [
+            rank for rank, local_size in enumerate(local_column_sizes)
+            if local_size > 0
+        ]
+        column_ranges = self.comm.allgather(self.W.getOwnershipRangeColumn())
+        if (column_owners != [0]
+                or local_column_sizes[0] != columns
+                or column_ranges[0] != (0, columns)):
+            raise ValueError(
+                "All reduced columns of W must be owned by rank zero."
+            )
+        self._coefficient_root = column_owners[0]
+
+        local_values = self.W.getDenseArray()
+        local_finite = bool(numpy.all(numpy.isfinite(local_values)))
+        if not all(self.comm.allgather(local_finite)):
+            raise ValueError("W contains invalid values.")
+
+        gram = self.W.transposeMatMult(self.W)
+        try:
+            gram.convert("dense")
+            gram_is_orthonormal = None
+            if self.comm.rank == self._coefficient_root:
+                gram_is_orthonormal = numpy.allclose(
+                    gram.getDenseArray(), numpy.eye(columns)
+                )
+            gram_is_orthonormal = self.comm.bcast(
+                gram_is_orthonormal, root=self._coefficient_root
+            )
+        finally:
+            gram.destroy()
+        if not gram_is_orthonormal:
+            raise ValueError("The columns of W must be orthonormal.")
 
         # Store the reduced dimension.
-        self._reduced_dim = self.W.shape[1]
+        self._reduced_dim = columns
 
-        # Distinguish this space symbolically.
-        self._label = f"reduced_{id(self)}"
+        # Use the same symbolic label on every rank.
+        local_label = (
+            f"reduced_{id(self)}"
+            if self.comm.rank == self._coefficient_root else None
+        )
+        self._label = self.comm.bcast(
+            local_label, root=self._coefficient_root
+        )
 
         self._ufl_function_space = ufl.FunctionSpace(
             self.mesh().ufl_mesh(),
             self.ufl_element(),
-            label=self._label # This would not work in parrallel
+            label=self._label
         )
 
     def dim(self):
@@ -2060,7 +2209,7 @@ class ReducedFunctionSpace(FunctionSpace):
                 sf=op3.single_star_sf(
                     self.comm,
                     self._reduced_dim,
-                    root=0
+                    root=self._coefficient_root
                 )
             ),
             "dof"
@@ -2088,9 +2237,10 @@ class ReducedFunctionSpace(FunctionSpace):
     def field_ises(self):
         """Global indices of the single ReducedFunctionSpace field."""
 
+        column_start, column_end = self.W.getOwnershipRangeColumn()
         iset = PETSc.IS().createStride(
-            self.dim(),
-            first=0,
+            column_end - column_start,
+            first=column_start,
             step=1,
             comm=self.comm
         )

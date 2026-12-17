@@ -357,16 +357,18 @@ def RestrictedFunctionSpace(function_space, boundary_set=frozenset(), name=None)
 
 
 @PETSc.Log.EventDecorator("CreateFunctionSpace")
-def ReducedFunctionSpace(function_space, W, name=None):
+def ReducedFunctionSpace(function_space, W, name=None,*, bcs=None):
     """Create a basis-defined subspace of a finite element space.
 
     Parameters
     ----------
     function_space :
         The original finite element function space.
-    W :
-        Matrix whose columns define the reduced basis in
-        the original finite element coordinates.
+    W : PETSc.Mat or numpy.ndarray
+        Matrix whose columns define the reduced basis in the original finite
+        element coordinates. PETSc matrices must match the ambient row layout
+        and place all reduced columns on rank zero. NumPy arrays are converted
+        to PETSc matrices with that layout.
     name :
         An optional name for the reduced space.
     """
@@ -380,11 +382,6 @@ def ReducedFunctionSpace(function_space, W, name=None):
         raise NotImplementedError(
             "Only ordinary, unmixed function spaces "
             "are currently supported."
-        )
-
-    if function_space.comm.size != 1:
-        raise NotImplementedError(
-            "Parallel reduced spaces are not implemented."
         )
 
     if function_space.value_size != 1:
@@ -413,7 +410,28 @@ def ReducedFunctionSpace(function_space, W, name=None):
     )
 
     # Attaches the geometry to the internal reduced function space, which is a subclass of :class:`.WithGeometry`.
-    return impl.WithGeometry(
+    # return impl.WithGeometry(
+    #     reduced_topological_space,
+    #     mesh
+    # )
+
+    reduced_space = impl.WithGeometry(
         reduced_topological_space,
         mesh
     )
+
+    if bcs is not None:
+        from firedrake.bcs import DirichletBC
+        from firedrake.functionspaceimpl import check_homogeneous_basis
+
+        if isinstance(bcs, DirichletBC):
+            bcs = (bcs,)
+
+        for bc in bcs:
+            check_homogeneous_basis(
+                function_space,
+                reduced_topological_space.W,
+                bc
+            )
+
+    return reduced_space

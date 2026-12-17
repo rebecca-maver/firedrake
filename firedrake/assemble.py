@@ -278,28 +278,14 @@ def _update_reduced_coefficients(coefficient_pairs):
 
     for coefficient, ambient_coefficient, W in coefficient_pairs:
 
-        # Read the independent ReducedFunctionSpace coefficients.
-        # .dat accesses the underlying numerical data associated with the reduced function
-        with coefficient.dat.vec_ro as vec:
-
-            a = vec.getArray(
-                readonly=True
-            ).copy()
-
-        # Embed into the ambient finite element space.
-        # This takes place before every numerical assembly, so that a nonlinear functional
-        # is evaluated at every update
-        ambient_values = W @ a
-
-        # Update the ambient Function. We check dim(V_h) = size(Wa)
-        with ambient_coefficient.dat.vec_wo as vec:
-
-            if vec.getSize() != ambient_values.size:
-                raise ValueError(
-                    "Incorrect ambient coefficient size."
-                )
-
-            vec.getArray()[:] = ambient_values
+        # Embed the reduced coefficient vector into its ambient representation
+        # before each numerical assembly.
+        with coefficient.dat.vec_ro as reduced_vec:
+            with ambient_coefficient.dat.vec_wo as ambient_vec:
+                expected_shape = (ambient_vec.getSize(), reduced_vec.getSize())
+                if W.getSize() != expected_shape:
+                    raise ValueError("Incorrect reduced coefficient size.")
+                W.mult(reduced_vec, ambient_vec)
 
 
 def get_form_assembler(form: ufl.form.Form | ufl.ZeroBaseForm | ufl.Interpolate | slate.TensorBase,
@@ -527,7 +513,7 @@ class ReducedAssembler(AbstractFormAssembler):
     spaces, followed by the appropriate basis transformations.
 
     Supports ordinary scalar, linear and bilinear UFL forms
-    for serial, real-valued reduced function spaces.
+    for real-valued scalar reduced spaces with rank-zero coefficient ownership.
     """
 
     def __init__(self, form, **kwargs):
@@ -625,11 +611,13 @@ class ReducedAssembler(AbstractFormAssembler):
 
         elif self._rank == 2:
 
-            # Create a dense PETSc matrix.
+            # Match the matrix layout to its argument coefficient layouts.
+            row_vec = self._form.arguments()[0].function_space().template_vec
+            col_vec = self._form.arguments()[1].function_space().template_vec
             petscmat = PETSc.Mat().createDense(
-                size=shape,
-                comm=self._form.arguments()[0]
-                    .function_space().comm
+                size=((row_vec.getLocalSize(), shape[0]),
+                      (col_vec.getLocalSize(), shape[1])),
+                comm=self._form.arguments()[0].function_space().comm,
             )
 
             petscmat.setUp()
@@ -708,40 +696,32 @@ class ReducedAssembler(AbstractFormAssembler):
 
             W_test, = self._transformations
 
-            # Extract the ambient residual.
-            with ambient_tensor.dat.vec_ro as vec:
-                b = vec.getArray(readonly=True).copy()
-
-            # Restrict the residual to the ReducedFunctionSpace dual space.
-            if W_test is not None:
-                result = W_test.T @ b
-            else:
-                result = b
-
             # Check the output tensor.
             if not isinstance(tensor, firedrake.Cofunction):
-                raise TypeError(
-                    "Expected a Firedrake Cofunction."
-                )
+                raise TypeError("Expected a Firedrake Cofunction.")
 
             test, = self._form.arguments()
-
             expected_space = test.function_space().dual()
-
             if tensor.function_space() != expected_space:
                 raise ValueError(
                     "Incorrect ReducedFunctionSpace cofunction space."
                 )
 
-            # Store the projected residual.
-            with tensor.dat.vec as vec:
-
-                if vec.getSize() != result.size:
-                    raise ValueError(
-                        "Incorrect ReducedFunctionSpace vector size."
+            # Restrict the ambient residual using the transpose basis action.
+            with ambient_tensor.dat.vec_ro as ambient_vec:
+                with tensor.dat.vec_wo as reduced_vec:
+                    expected_size = (
+                        W_test.getSize()[1] if W_test is not None
+                        else ambient_vec.getSize()
                     )
-
-                vec.getArray()[:] = result
+                    if reduced_vec.getSize() != expected_size:
+                        raise ValueError(
+                            "Incorrect ReducedFunctionSpace vector size."
+                        )
+                    if W_test is not None:
+                        W_test.multTranspose(ambient_vec, reduced_vec)
+                    else:
+                        ambient_vec.copy(result=reduced_vec)
 
 
         #Bilinear form assembly
@@ -750,54 +730,69 @@ class ReducedAssembler(AbstractFormAssembler):
 
             W_test, W_trial = self._transformations
 
-            # Extract the ambient matrix.
-            dense = ambient_tensor.petscmat.convert("dense")
-
-            try:
-                A = dense.getDenseArray().copy()
-            finally:
-                dense.destroy()
-
-            # Apply the basis transformations.
-            if W_test is not None:
-                A = W_test.T @ A
-
-            if W_trial is not None:
-                A = A @ W_trial
-
-            result = A
-
-            # Check the output tensor.
+            # Check the output tensor before constructing the projected matrix.
             if not isinstance(tensor, Matrix):
-                raise TypeError(
-                    "Expected a Firedrake Matrix."
-                )
+                raise TypeError("Expected a Firedrake Matrix.")
 
             petscmat = tensor.petscmat
-
-            if petscmat.getSize() != result.shape:
+            expected_shape = tuple(
+                argument.function_space().dim()
+                for argument in self._form.arguments()
+            )
+            if petscmat.getSize() != expected_shape:
                 raise ValueError(
                     "Incorrect ReducedFunctionSpace matrix shape."
                 )
-
             if tensor.arguments() != self._form.arguments():
                 raise ValueError(
                     "Incorrect ReducedFunctionSpace matrix argument spaces."
                 )
 
-            rows = numpy.arange(
-                result.shape[0],
-                dtype=PETSc.IntType
-            )
+            ambient_mat = ambient_tensor.petscmat
+            first_product = None
+            projected = None
+            try:
+                if W_trial is not None:
+                    # Apply the trial basis first. This keeps the ambient
+                    # operator sparse for the PETSc MatMult operation.
+                    first_product = ambient_mat.matMult(W_trial)
+                    if W_test is not None:
+                        projected = W_test.transposeMatMult(first_product)
+                    else:
+                        projected = first_product
+                        first_product = None
+                elif W_test is not None:
+                    # Compute (A^T W_test)^T = W_test^T A. This ordering also
+                    # avoids a dense-by-sparse MatTransposeMatMult.
+                    first_product = ambient_mat.transposeMatMult(W_test)
+                    projected = first_product.transpose()
+                else:
+                    projected = ambient_mat.copy()
 
-            cols = numpy.arange(
-                result.shape[1],
-                dtype=PETSc.IntType
-            )
+                # Reduced output tensors are currently dense Firedrake matrices.
+                # PETSc performs the transformations; copy the final entries
+                # into the tensor allocated by the Firedrake assembler.
+                dense = projected.copy()
+                try:
+                    dense.convert("dense")
+                    result = dense.getDenseArray().copy()
+                finally:
+                    dense.destroy()
 
-            # Store the projected matrix.
-            petscmat.setValues(rows, cols, result)
-            petscmat.assemble()
+                row_start, row_end = petscmat.getOwnershipRange()
+                rows = numpy.arange(row_start, row_end, dtype=PETSc.IntType)
+                cols = numpy.arange(result.shape[1], dtype=PETSc.IntType)
+                if result.shape != (row_end - row_start, len(cols)):
+                    raise ValueError(
+                        "Projected matrix values do not match the output layout."
+                    )
+                petscmat.setValues(rows, cols, result)
+                petscmat.assemble()
+            finally:
+                if projected is not None:
+                    projected.destroy()
+                if first_product is not None:
+                    first_product.destroy()
 
         else:
 
