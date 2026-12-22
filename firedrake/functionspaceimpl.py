@@ -614,6 +614,31 @@ class WithGeometryBase:
             else:
                 break
 
+        if (
+            isinstance(V_parent.topological, MixedFunctionSpace)
+            and V_parent.topological._is_product_of_reduced_spaces()
+        ):
+            if mesh is not None or element is not None or kwargs:
+                raise NotImplementedError(
+                    "Reconstructing mixed reduced spaces with a changed mesh "
+                    "or element is not implemented."
+                )
+            from firedrake.functionspace import (
+                MixedFunctionSpace as make_mixed_space,
+            )
+            component_spaces = tuple(
+                WithGeometry(space, component_mesh)
+                for space, component_mesh in zip(
+                    V_parent.topological._orig_spaces,
+                    V_parent.mesh(),
+                    strict=True,
+                )
+            )
+            reconstructed = make_mixed_space(component_spaces, name=name)
+            for index in reversed(indices):
+                reconstructed = reconstructed.sub(index)
+            return reconstructed
+
         if mesh is None:
             mesh = V_parent.mesh()
         if element is None:
@@ -2369,6 +2394,46 @@ class MixedFunctionSpace(AbstractFunctionSpace):
             axis_tree, unindexed=unindexed, targets=targets
         )
 
+    def _is_product_of_reduced_spaces(self):
+        return all(
+            isinstance(space, (ReducedFunctionSpace, ProxyReducedFunctionSpace))
+            for space in self._orig_spaces
+        )
+
+    @cached_property_until_mesh_topology_changes
+    @_dof_dset_cached
+    def axes(self):
+        if not self._is_product_of_reduced_spaces():
+            return super().axes
+
+        # Reduced coefficients are algebraic, not mesh nodal values. Give each
+        # mixed field its own child coefficient axis while retaining the
+        # rank-zero ownership from the shared reduced basis space.
+        axis_tree = op3.AxisTree(self.field_axis, comm=self.comm)
+        for field_component, subspace in zip(
+            self.field_axis.components, self._orig_spaces, strict=True
+        ):
+            reduced_space = (
+                subspace.reduced_space
+                if isinstance(subspace, ProxyReducedFunctionSpace)
+                else subspace
+            )
+            leaf_path = idict({
+                self.field_axis.label: field_component.label
+            })
+            axis_tree = axis_tree.add_subtree(
+                leaf_path,
+                reduced_space.axes.materialize(),
+            )
+        return axis_tree
+
+    @cached_property_until_mesh_topology_changes
+    @_dof_dset_cached
+    def template_vec(self):
+        if self._is_product_of_reduced_spaces():
+            return self.axes.template_vec(())
+        return super().template_vec
+
     @cached_property_until_mesh_topology_changes
     def dm_axis_constraints(self) -> tuple[AxisConstraint, ...]:
         return merge_axis_constraints(
@@ -2622,6 +2687,76 @@ class ProxyFunctionSpace(FunctionSpace):
         return super(ProxyFunctionSpace, self).make_dat(*args, **kwargs)
 
 
+class ProxyReducedFunctionSpace(ProxyFunctionSpace):
+    """Indexed view of an existing ReducedFunctionSpace.
+
+    The proxy has its own field/index identity but delegates its reduced basis
+    and algebraic coefficient layout to the original reduced space. In
+    particular, constructing a mixed product does not copy or revalidate W.
+    """
+
+    def __new__(cls, reduced_space, index, parent):
+        # These proxies are topological spaces. The enclosing mixed
+        # WithGeometry wrapper attaches the geometry in the usual way.
+        return object.__new__(cls)
+
+    def __init__(self, reduced_space, index, parent):
+        if isinstance(reduced_space, ProxyReducedFunctionSpace):
+            reduced_space = reduced_space.reduced_space
+        if not isinstance(reduced_space, ReducedFunctionSpace):
+            raise TypeError("Expected a ReducedFunctionSpace to proxy.")
+
+        super().__init__(
+            reduced_space.mesh(),
+            reduced_space.ufl_element(),
+            name=reduced_space.name,
+        )
+        self.reduced_space = reduced_space
+        self.function_space = reduced_space.function_space
+        self.index = index
+        self.parent = parent
+        self.identifier = "indexed_reduced"
+        self.no_dats = False
+
+    @property
+    def W(self):
+        return self.reduced_space.W
+
+    @property
+    def coefficient_axis(self):
+        return self.reduced_space.coefficient_axis
+
+    @property
+    def axes(self):
+        return self.reduced_space.axes
+
+    @property
+    def template_vec(self):
+        return self.reduced_space.template_vec
+
+    def dim(self):
+        return self.reduced_space.dim()
+
+    def collapse(self):
+        return self.reduced_space
+
+    def __eq__(self, other):
+        return (
+            isinstance(other, ProxyReducedFunctionSpace)
+            and self.reduced_space is other.reduced_space
+            and self.index == other.index
+        )
+
+    def __hash__(self):
+        return hash((id(self.reduced_space), self.index))
+
+    def __repr__(self):
+        return (
+            f"ProxyReducedFunctionSpace(index={self.index}, "
+            f"reduced_space={self.reduced_space!r})"
+        )
+
+
 class ProxyRestrictedFunctionSpace(RestrictedFunctionSpace):
     r"""A :class:`RestrictedFunctionSpace` that one can attach extra properties to.
 
@@ -2691,7 +2826,9 @@ def IndexedFunctionSpace(index, space, parent):
     :returns: A new :class:`ProxyFunctionSpace` with index and parent
         set.
     """
-    if space.ufl_element().family() == "Real":
+    if isinstance(space, (ReducedFunctionSpace, ProxyReducedFunctionSpace)):
+        new = ProxyReducedFunctionSpace(space, index, parent)
+    elif space.ufl_element().family() == "Real":
         new = RealFunctionSpace(space.mesh(), space.ufl_element(), name=space.name)
     elif len(space.boundary_set) > 0:
         new = ProxyRestrictedFunctionSpace(space.function_space, name=space.name, boundary_set=space.boundary_set)

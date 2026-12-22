@@ -306,11 +306,40 @@ def MixedFunctionSpace(spaces, name=None, mesh=None, _labels=None):
         # We had not implemented something in between, so let's make it primal
         cls = impl.WithGeometry
 
-    # Get topological spaces
+    # Get topological spaces and identify the supported reduced-product case.
     spaces = tuple(s.topological for s in flatten(spaces))
+    reduced_spaces = tuple(
+        space.reduced_space
+        if isinstance(space, impl.ProxyReducedFunctionSpace)
+        else space
+        for space in spaces
+        if isinstance(space, (impl.ReducedFunctionSpace, impl.ProxyReducedFunctionSpace))
+    )
+    if reduced_spaces:
+        if len(reduced_spaces) != len(spaces):
+            raise NotImplementedError(
+                "Mixed spaces containing reduced spaces must initially "
+                "contain only reduced-space factors."
+            )
+        if any(space is not reduced_spaces[0] for space in reduced_spaces):
+            raise NotImplementedError(
+                "Mixed reduced spaces must initially use the same "
+                "ReducedFunctionSpace in every factor."
+            )
+        if _labels is None:
+            # Repeated factors may all inherit the same user-supplied reduced
+            # space name. Mixed field labels are identifiers and must still be
+            # unique, so include the factor index without duplicating the basis.
+            base_name = reduced_spaces[0].name or "reduced"
+            _labels = tuple(
+                f"{base_name}_{i}" for i in range(len(reduced_spaces))
+            )
+
     # Error checking
     for space in spaces:
-        if type(space) in (impl.FunctionSpace, impl.RealFunctionSpace, impl.RestrictedFunctionSpace):
+        if isinstance(space, (impl.ReducedFunctionSpace, impl.ProxyReducedFunctionSpace)):
+            continue
+        elif type(space) in (impl.FunctionSpace, impl.RealFunctionSpace, impl.RestrictedFunctionSpace):
             continue
         elif type(space) in (impl.ProxyFunctionSpace, impl.ProxyRestrictedFunctionSpace):
             if space.component is not None:

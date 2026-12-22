@@ -4,6 +4,7 @@ import itertools
 import numbers
 from collections import defaultdict
 from collections.abc import Mapping
+from dataclasses import dataclass
 from functools import cached_property
 
 import firedrake
@@ -158,6 +159,29 @@ def _is_reduced_space(obj):
     # inspect the topological space to identify reduced spaces.
     return isinstance(V.topological, ReducedFunctionSpace)
 
+
+def _is_mixed_reduced_space(obj):
+    """Return whether an object belongs to a mixed product of reduced spaces."""
+
+    V = obj.function_space()
+    return (
+        isinstance(V.topological, firedrake.functionspaceimpl.MixedFunctionSpace)
+        and V.topological._is_product_of_reduced_spaces()
+    )
+
+
+@dataclass(frozen=True)
+class _MixedReducedTransformation:
+    """Symbolic lowering metadata for a mixed reduced argument."""
+
+    reduced_space: object
+    num_fields: int
+
+    @property
+    def W(self):
+        return self.reduced_space.W
+
+
 def _ambient_space(V):
     """Recover the ambient geometric space of a ReducedFunctionSpace."""
 
@@ -165,6 +189,29 @@ def _ambient_space(V):
         V.topological.function_space,
         V.mesh()
     )
+
+
+def _ambient_mixed_space(V):
+    """Recover the ambient mixed space corresponding to a reduced product."""
+
+    mixed = V.topological
+    if not mixed._is_product_of_reduced_spaces():
+        raise NotImplementedError(
+            "Mixed ReducedFunctionSpace arguments must be products of reduced spaces."
+        )
+
+    ambient_spaces = []
+    for space, mesh in zip(mixed._orig_spaces, V.mesh(), strict=True):
+        reduced = (
+            space.reduced_space
+            if isinstance(space, firedrake.functionspaceimpl.ProxyReducedFunctionSpace)
+            else space
+        )
+        ambient_spaces.append(
+            firedrake.functionspaceimpl.WithGeometry(reduced.function_space, mesh)
+        )
+    return firedrake.MixedFunctionSpace(tuple(ambient_spaces))
+
 
 def _lower_reduced_arguments(form):
     """
@@ -212,6 +259,22 @@ def _lower_reduced_arguments(form):
             # The information determines when to left/right project
             transformations.append(reduced.W)
 
+        elif _is_mixed_reduced_space(argument):
+            mixed = V.topological
+            reduced = mixed._orig_spaces[0]
+            if isinstance(
+                reduced,
+                firedrake.functionspaceimpl.ProxyReducedFunctionSpace,
+            ):
+                reduced = reduced.reduced_space
+
+            replacements[argument] = argument.reconstruct(
+                function_space=_ambient_mixed_space(V)
+            )
+            transformations.append(
+                _MixedReducedTransformation(reduced, len(mixed._orig_spaces))
+            )
+
         else:
             # This describes when an test/trial argument does not need to be transformed
             transformations.append(None)
@@ -244,6 +307,26 @@ def _lower_reduced_coefficients(form):
 
         V = coefficient.function_space()
 
+        if _is_mixed_reduced_space(coefficient):
+            mixed = V.topological
+            reduced = mixed._orig_spaces[0]
+            if isinstance(
+                reduced,
+                firedrake.functionspaceimpl.ProxyReducedFunctionSpace,
+            ):
+                reduced = reduced.reduced_space
+
+            ambient_coefficient = firedrake.Function(_ambient_mixed_space(V))
+            replacements[coefficient] = ambient_coefficient
+            coefficient_pairs.append(
+                (
+                    coefficient,
+                    ambient_coefficient,
+                    _MixedReducedTransformation(reduced, len(mixed._orig_spaces)),
+                )
+            )
+            continue
+
         if _is_reduced_space(coefficient):
 
             reduced = V.topological
@@ -273,19 +356,140 @@ def _lower_reduced_coefficients(form):
     return ambient_form, tuple(coefficient_pairs)
 
 
+def _restrict_reduced_vector(ambient_coefficient, reduced_coefficient, W):
+    """Apply one transpose basis matrix to an ambient residual field."""
+
+    with ambient_coefficient.dat.vec_ro as ambient_vec:
+        with reduced_coefficient.dat.vec_wo as reduced_vec:
+            expected_shape = (ambient_vec.getSize(), reduced_vec.getSize())
+            if W.getSize() != expected_shape:
+                raise ValueError("Incorrect reduced residual field size.")
+            W.multTranspose(ambient_vec, reduced_vec)
+
+
 def _update_reduced_coefficients(coefficient_pairs):
-    """Embed current ReducedFunctionSpace coefficients into ambient Functions."""
+    """Embed coefficients and return the number of PETSc basis multiplies."""
 
-    for coefficient, ambient_coefficient, W in coefficient_pairs:
+    embeddings = 0
+    for coefficient, ambient_coefficient, transformation in coefficient_pairs:
+        if isinstance(transformation, _MixedReducedTransformation):
+            if (
+                len(coefficient.subfunctions) != transformation.num_fields
+                or len(ambient_coefficient.subfunctions) != transformation.num_fields
+            ):
+                raise ValueError("Incorrect mixed reduced coefficient field count.")
+            for reduced_field, ambient_field in zip(
+                coefficient.subfunctions,
+                ambient_coefficient.subfunctions,
+                strict=True,
+            ):
+                _embed_reduced_vector(reduced_field, ambient_field, transformation.W)
+                embeddings += 1
+        else:
+            _embed_reduced_vector(coefficient, ambient_coefficient, transformation)
+            embeddings += 1
+    return embeddings
 
-        # Embed the reduced coefficient vector into its ambient representation
-        # before each numerical assembly.
-        with coefficient.dat.vec_ro as reduced_vec:
-            with ambient_coefficient.dat.vec_wo as ambient_vec:
-                expected_shape = (ambient_vec.getSize(), reduced_vec.getSize())
-                if W.getSize() != expected_shape:
-                    raise ValueError("Incorrect reduced coefficient size.")
-                W.mult(reduced_vec, ambient_vec)
+
+def _embed_reduced_vector(coefficient, ambient_coefficient, W):
+    """Apply one PETSc basis matrix to a reduced field coefficient."""
+
+    with coefficient.dat.vec_ro as reduced_vec:
+        with ambient_coefficient.dat.vec_wo as ambient_vec:
+            expected_shape = (ambient_vec.getSize(), reduced_vec.getSize())
+            if W.getSize() != expected_shape:
+                raise ValueError("Incorrect reduced coefficient size.")
+            W.mult(reduced_vec, ambient_vec)
+
+
+def _mixed_field_count(argument, transformation):
+    """Number of field blocks represented by an argument transformation."""
+
+    if isinstance(transformation, _MixedReducedTransformation):
+        return transformation.num_fields
+    V = argument.function_space()
+    return len(V.topological) if is_mixed(V) else 1
+
+
+def _field_basis(transformation, field):
+    """Basis matrix for a field, or None when that field is untransformed."""
+
+    if isinstance(transformation, _MixedReducedTransformation):
+        return transformation.W
+    if field:
+        if transformation is not None:
+            raise ValueError("A scalar reduced transformation has one field.")
+        return None
+    return transformation
+
+
+def _field_output_dimension(argument, transformation, field):
+    W = _field_basis(transformation, field)
+    if W is not None:
+        return W.getSize()[1]
+    V = argument.function_space()
+    return V[field].dim() if is_mixed(V) else V.dim()
+
+
+def _project_matrix_block(ambient_block, W_test, W_trial):
+    """Compute W_test.T A W_trial using sparse-preserving PETSc products."""
+
+    first = None
+    projected = None
+    try:
+        if W_trial is not None:
+            first = ambient_block.matMult(W_trial)
+            if W_test is not None:
+                projected = W_test.transposeMatMult(first)
+            else:
+                projected = first
+                first = None
+        elif W_test is not None:
+            first = ambient_block.transposeMatMult(W_test)
+            projected = first.transpose()
+        else:
+            projected = ambient_block.copy()
+
+        dense = projected.copy()
+        try:
+            dense.convert("dense")
+            if dense.getType() not in ("seqdense", "mpidense"):
+                raise TypeError("Projected intermediate blocks must use PETSc DENSE storage.")
+            return dense
+        except Exception:
+            dense.destroy()
+            raise
+    finally:
+        if first is not None:
+            first.destroy()
+        if projected is not None:
+            projected.destroy()
+
+
+def _write_projected_block(output, block, row_offset, col_offset,
+                           row_size, col_size):
+    """Copy a projected PETSc block into its field position in a dense matrix."""
+
+    local_rows = block.getDenseArray().copy()
+    block_start, block_end = block.getOwnershipRange()
+    output_start, output_end = output.getOwnershipRange()
+    start = max(output_start, row_offset)
+    end = min(output_end, row_offset + row_size)
+    if start >= end:
+        rows = numpy.empty(0, dtype=PETSc.IntType)
+        values = numpy.empty((0, col_size), dtype=ScalarType)
+    else:
+        local_start = start - row_offset - block_start
+        local_end = end - row_offset - block_start
+        if local_start < 0 or local_end > local_rows.shape[0]:
+            raise ValueError(
+                "Projected block row ownership does not match the reduced layout."
+            )
+        rows = numpy.arange(start, end, dtype=PETSc.IntType)
+        values = local_rows[local_start:local_end, :col_size]
+    cols = numpy.arange(col_offset, col_offset + col_size, dtype=PETSc.IntType)
+    if len(rows):
+        output.setValues(rows, cols, values)
 
 
 def get_form_assembler(form: ufl.form.Form | ufl.ZeroBaseForm | ufl.Interpolate | slate.TensorBase,
@@ -294,14 +498,14 @@ def get_form_assembler(form: ufl.form.Form | ufl.ZeroBaseForm | ufl.Interpolate 
 
 
     has_reduced_arguments = any(
-        _is_reduced_space(argument)
+        _is_reduced_space(argument) or _is_mixed_reduced_space(argument)
         for argument in form.arguments()
     )
 
     has_reduced_coefficients = (
         isinstance(form, ufl.Form)
         and any(
-            _is_reduced_space(coefficient)
+            _is_reduced_space(coefficient) or _is_mixed_reduced_space(coefficient)
             for coefficient in form.coefficients()
             if isinstance(coefficient, firedrake.Function)
         )
@@ -512,8 +716,11 @@ class ReducedAssembler(AbstractFormAssembler):
     Assembly is performed on the ambient finite element
     spaces, followed by the appropriate basis transformations.
 
-    Supports ordinary scalar, linear and bilinear UFL forms
-    for real-valued scalar reduced spaces with rank-zero coefficient ownership.
+    Supports scalar and mixed linear/bilinear forms on basis-defined
+    subspaces with rank-zero coefficient ownership. Mixed ambient bilinear
+    forms use PETSc NEST storage with AIJ blocks; projected reduced matrices
+    use PETSc DENSE storage. A shared basis is applied independently to each
+    mixed field and block.
     """
 
     def __init__(self, form, **kwargs):
@@ -542,9 +749,29 @@ class ReducedAssembler(AbstractFormAssembler):
                 "Diagonal ReducedFunctionSpace assembly is not supported."
             )
 
-        if kwargs.get("mat_type") not in (None, "aij"):
+        has_mixed_reduced_arguments = any(
+            _is_mixed_reduced_space(argument) for argument in form.arguments()
+        )
+        # Firedrake's nonlinear solver supplies its default "aij" value even
+        # when the reduced assembler must choose its own ambient NEST layout.
+        allowed_mat_types = (
+            (None, "aij", "nest")
+            if has_mixed_reduced_arguments
+            else (None, "aij")
+        )
+        if (
+            has_mixed_reduced_arguments
+            and kwargs.get("sub_mat_type") not in (None, "aij")
+        ):
             raise NotImplementedError(
-                "Only explicit ReducedFunctionSpace assembly is supported."
+                "Mixed reduced ambient matrix blocks currently require AIJ storage."
+            )
+        if kwargs.get("mat_type") not in allowed_mat_types:
+            raise NotImplementedError(
+                "Mixed reduced bilinear assembly uses an ambient NEST matrix "
+                "with AIJ blocks and returns a dense reduced matrix."
+                if has_mixed_reduced_arguments
+                else "Only explicit ReducedFunctionSpace assembly is supported."
             )
 
         # These options affect numerical assembly, so retain them for the
@@ -560,6 +787,10 @@ class ReducedAssembler(AbstractFormAssembler):
             ambient_form,
             self._transformations
         ) = _lower_reduced_arguments(form)
+        self._has_mixed_reduced_arguments = any(
+            isinstance(transformation, _MixedReducedTransformation)
+            for transformation in self._transformations
+        )
 
         # Lower numerical coefficient functions.
         (
@@ -578,7 +809,11 @@ class ReducedAssembler(AbstractFormAssembler):
         }
 
         if self._rank == 2:
-            ambient_kwargs["mat_type"] = "aij"
+            if self._has_mixed_reduced_arguments:
+                ambient_kwargs["mat_type"] = "nest"
+                ambient_kwargs["sub_mat_type"] = "aij"
+            else:
+                ambient_kwargs["mat_type"] = "aij"
 
         # Constructs the ordinary assembler for the ambient form
         # This is used to perform the ordinary finite element assembly, which is then projected onto the subspace.
@@ -587,6 +822,25 @@ class ReducedAssembler(AbstractFormAssembler):
             **ambient_kwargs
         )
 
+        # Lightweight counters expose where offline/online work is spent.
+        # They count actual Firedrake/PETSc operations performed by this
+        # assembler instance, not symbolic assembler construction.
+        self._assembly_stats = {
+            "ambient_assembly_calls": 0,
+            "coefficient_embedding_calls": 0,
+            "vector_projection_calls": 0,
+            "matrix_projection_calls": 0,
+        }
+
+    @property
+    def assembly_stats(self):
+        """Return a copy of operation counts for this assembler instance."""
+        return dict(self._assembly_stats)
+
+    def reset_assembly_stats(self):
+        """Reset operation counts without changing assembler or tensor state."""
+        for name in self._assembly_stats:
+            self._assembly_stats[name] = 0
 
     def allocate(self):
         """Allocate storage for the assembled ReducedFunctionSpace tensor."""
@@ -640,6 +894,79 @@ class ReducedAssembler(AbstractFormAssembler):
 
 
 
+    def _assemble_mixed_bilinear(self, ambient_tensor, tensor,
+                                 test_transformation, trial_transformation):
+        """Project an ambient NEST matrix blockwise into one dense reduced matrix."""
+
+        if not isinstance(tensor, Matrix):
+            raise TypeError("Expected a Firedrake Matrix.")
+        output = tensor.petscmat
+        expected_shape = tuple(
+            argument.function_space().dim()
+            for argument in self._form.arguments()
+        )
+        if output.getType() not in ("seqdense", "mpidense"):
+            raise TypeError("Mixed reduced output matrices must use PETSc DENSE storage.")
+        if output.getSize() != expected_shape:
+            raise ValueError("Incorrect mixed ReducedFunctionSpace matrix shape.")
+        if tensor.arguments() != self._form.arguments():
+            raise ValueError("Incorrect mixed ReducedFunctionSpace matrix arguments.")
+
+        ambient = ambient_tensor.petscmat
+        row_argument, col_argument = self._form.arguments()
+        nrows = _mixed_field_count(row_argument, test_transformation)
+        ncols = _mixed_field_count(col_argument, trial_transformation)
+        if ambient.getType() != "nest":
+            raise TypeError(
+                "Mixed reduced ambient bilinear assembly requires PETSc NEST storage."
+            )
+
+        output.zeroEntries()
+        row_offsets = [0]
+        col_offsets = [0]
+        row_sizes = [
+            _field_output_dimension(row_argument, test_transformation, i)
+            for i in range(nrows)
+        ]
+        col_sizes = [
+            _field_output_dimension(col_argument, trial_transformation, j)
+            for j in range(ncols)
+        ]
+        for size in row_sizes:
+            row_offsets.append(row_offsets[-1] + size)
+        for size in col_sizes:
+            col_offsets.append(col_offsets[-1] + size)
+        if (row_offsets[-1], col_offsets[-1]) != expected_shape:
+            raise ValueError("Reduced field dimensions do not match the mixed matrix layout.")
+
+        for i in range(nrows):
+            for j in range(ncols):
+                block = ambient.getNestSubMatrix(i, j)
+                if block is None:
+                    raise ValueError(f"Missing ambient NEST matrix block ({i}, {j}).")
+                if block.getType() not in ("seqaij", "mpiaij"):
+                    raise TypeError(
+                        f"Ambient matrix block ({i}, {j}) must use PETSc AIJ storage."
+                    )
+                W_test = _field_basis(test_transformation, i)
+                W_trial = _field_basis(trial_transformation, j)
+                if W_test is not None or W_trial is not None:
+                    self._assembly_stats["matrix_projection_calls"] += 1
+                projected = _project_matrix_block(block, W_test, W_trial)
+                try:
+                    _write_projected_block(
+                        output,
+                        projected,
+                        row_offsets[i],
+                        col_offsets[j],
+                        row_sizes[i],
+                        col_sizes[j],
+                    )
+                finally:
+                    projected.destroy()
+        output.assemble()
+
+
     def assemble(self, tensor=None, current_state=None, *,
                  needs_zeroing: bool | None = None,
                  weight: float | None = None,
@@ -673,15 +1000,15 @@ class ReducedAssembler(AbstractFormAssembler):
 
         # Update the physical representations of all
         # ReducedFunctionSpace coefficient functions.
-        _update_reduced_coefficients(
-            self._coefficient_pairs
+        self._assembly_stats["coefficient_embedding_calls"] += (
+            _update_reduced_coefficients(self._coefficient_pairs)
         )
 
         # Scalar functionals require no output transformation.
         if self._rank == 0:
-            return self._ambient_assembler.assemble(
-                tensor=tensor
-            )
+            result = self._ambient_assembler.assemble(tensor=tensor)
+            self._assembly_stats["ambient_assembly_calls"] += 1
+            return result
 
         # Allocate the output tensor if necessary.
         if tensor is None:
@@ -689,7 +1016,7 @@ class ReducedAssembler(AbstractFormAssembler):
 
         # Assemble the ambient linear or bilinear form.
         ambient_tensor = self._ambient_assembler.assemble()
-
+        self._assembly_stats["ambient_assembly_calls"] += 1
 
         # Linear form assembly
         if self._rank == 1:
@@ -707,6 +1034,23 @@ class ReducedAssembler(AbstractFormAssembler):
                     "Incorrect ReducedFunctionSpace cofunction space."
                 )
 
+            if isinstance(W_test, _MixedReducedTransformation):
+                ambient_fields = ambient_tensor.subfunctions
+                reduced_fields = tensor.subfunctions
+                if (
+                    len(ambient_fields) != W_test.num_fields
+                    or len(reduced_fields) != W_test.num_fields
+                ):
+                    raise ValueError("Incorrect mixed reduced residual field count.")
+                for ambient_field, reduced_field in zip(
+                    ambient_fields, reduced_fields, strict=True
+                ):
+                    self._assembly_stats["vector_projection_calls"] += 1
+                    _restrict_reduced_vector(
+                        ambient_field, reduced_field, W_test.W
+                    )
+                return tensor
+
             # Restrict the ambient residual using the transpose basis action.
             with ambient_tensor.dat.vec_ro as ambient_vec:
                 with tensor.dat.vec_wo as reduced_vec:
@@ -719,6 +1063,7 @@ class ReducedAssembler(AbstractFormAssembler):
                             "Incorrect ReducedFunctionSpace vector size."
                         )
                     if W_test is not None:
+                        self._assembly_stats["vector_projection_calls"] += 1
                         W_test.multTranspose(ambient_vec, reduced_vec)
                     else:
                         ambient_vec.copy(result=reduced_vec)
@@ -729,6 +1074,12 @@ class ReducedAssembler(AbstractFormAssembler):
         elif self._rank == 2:
 
             W_test, W_trial = self._transformations
+
+            if self._has_mixed_reduced_arguments:
+                self._assemble_mixed_bilinear(
+                    ambient_tensor, tensor, W_test, W_trial
+                )
+                return tensor
 
             # Check the output tensor before constructing the projected matrix.
             if not isinstance(tensor, Matrix):
@@ -749,6 +1100,8 @@ class ReducedAssembler(AbstractFormAssembler):
                 )
 
             ambient_mat = ambient_tensor.petscmat
+            if W_test is not None or W_trial is not None:
+                self._assembly_stats["matrix_projection_calls"] += 1
             first_product = None
             projected = None
             try:
