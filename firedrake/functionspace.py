@@ -17,7 +17,7 @@ import numbers
 
 # Controls which names are exported when doing `from firedrake import *`.
 __all__ = ("MixedFunctionSpace", "FunctionSpace",
-           "VectorFunctionSpace", "TensorFunctionSpace", "RestrictedFunctionSpace", "ReducedFunctionSpace")
+           "VectorFunctionSpace", "TensorFunctionSpace", "RestrictedFunctionSpace", "SpanFunctionSpace")
 
 
 @PETSc.Log.EventDecorator()
@@ -306,38 +306,38 @@ def MixedFunctionSpace(spaces, name=None, mesh=None, _labels=None):
         # We had not implemented something in between, so let's make it primal
         cls = impl.WithGeometry
 
-    # Get topological spaces and identify the supported reduced-product case.
+    # Get topological spaces and identify the supported span-product case.
     spaces = tuple(s.topological for s in flatten(spaces))
-    reduced_spaces = tuple(
-        space.reduced_space
-        if isinstance(space, impl.ProxyReducedFunctionSpace)
+    span_spaces = tuple(
+        space.span_space
+        if isinstance(space, impl.ProxySpanFunctionSpace)
         else space
         for space in spaces
-        if isinstance(space, (impl.ReducedFunctionSpace, impl.ProxyReducedFunctionSpace))
+        if isinstance(space, (impl.SpanFunctionSpace, impl.ProxySpanFunctionSpace))
     )
-    if reduced_spaces:
-        if len(reduced_spaces) != len(spaces):
+    if span_spaces:
+        if len(span_spaces) != len(spaces):
             raise NotImplementedError(
-                "Mixed spaces containing reduced spaces must initially "
-                "contain only reduced-space factors."
+                "Mixed spaces containing span spaces must initially "
+                "contain only span-space factors."
             )
-        if any(space is not reduced_spaces[0] for space in reduced_spaces):
+        if any(space is not span_spaces[0] for space in span_spaces):
             raise NotImplementedError(
-                "Mixed reduced spaces must initially use the same "
-                "ReducedFunctionSpace in every factor."
+                "Mixed span spaces must initially use the same "
+                "SpanFunctionSpace in every factor."
             )
         if _labels is None:
-            # Repeated factors may all inherit the same user-supplied reduced
+            # Repeated factors may all inherit the same user-supplied span
             # space name. Mixed field labels are identifiers and must still be
             # unique, so include the factor index without duplicating the basis.
-            base_name = reduced_spaces[0].name or "reduced"
+            base_name = span_spaces[0].name or "span"
             _labels = tuple(
-                f"{base_name}_{i}" for i in range(len(reduced_spaces))
+                f"{base_name}_{i}" for i in range(len(span_spaces))
             )
 
     # Error checking
     for space in spaces:
-        if isinstance(space, (impl.ReducedFunctionSpace, impl.ProxyReducedFunctionSpace)):
+        if isinstance(space, (impl.SpanFunctionSpace, impl.ProxySpanFunctionSpace)):
             continue
         elif type(space) in (impl.FunctionSpace, impl.RealFunctionSpace, impl.RestrictedFunctionSpace):
             continue
@@ -386,7 +386,7 @@ def RestrictedFunctionSpace(function_space, boundary_set=frozenset(), name=None)
 
 
 @PETSc.Log.EventDecorator("CreateFunctionSpace")
-def ReducedFunctionSpace(function_space, W, name=None,*, bcs=None):
+def SpanFunctionSpace(function_space, W, name=None,*, bcs=None):
     """Create a basis-defined subspace of a finite element space.
 
     Parameters
@@ -394,12 +394,12 @@ def ReducedFunctionSpace(function_space, W, name=None,*, bcs=None):
     function_space :
         The original finite element function space.
     W : PETSc.Mat or numpy.ndarray
-        Matrix whose columns define the reduced basis in the original finite
+        Matrix whose columns define the span basis in the original finite
         element coordinates. PETSc matrices must match the ambient row layout
-        and place all reduced columns on rank zero. NumPy arrays are converted
+        and place all span columns on rank zero. NumPy arrays are converted
         to PETSc matrices with that layout.
     name :
-        An optional name for the reduced space.
+        An optional name for the span space.
     """
 
     if not isinstance(function_space, impl.WithGeometry):
@@ -415,7 +415,7 @@ def ReducedFunctionSpace(function_space, W, name=None,*, bcs=None):
 
     if function_space.value_size != 1:
         raise NotImplementedError(
-            "Only scalar reduced spaces are supported."
+            "Only scalar span spaces are supported."
         )
 
     if function_space.parent is not None:
@@ -425,27 +425,27 @@ def ReducedFunctionSpace(function_space, W, name=None,*, bcs=None):
 
     if function_space.value_shape != ():
         raise NotImplementedError(
-            "ReducedFunctionSpace currently supports only scalar-valued "
+            "SpanFunctionSpace currently supports only scalar-valued "
             "ambient function spaces."
         )
 
     mesh = function_space.mesh()
 
-    # Creates the internal reduced function space, which is a subclass of :class:`.FunctionSpace`.
-    reduced_topological_space = impl.ReducedFunctionSpace(
+    # Creates the internal span function space, which is a subclass of :class:`.FunctionSpace`.
+    span_topological_space = impl.SpanFunctionSpace(
         function_space.topological,
         W,
         name=name
     )
 
-    # Attaches the geometry to the internal reduced function space, which is a subclass of :class:`.WithGeometry`.
+    # Attaches the geometry to the internal span function space, which is a subclass of :class:`.WithGeometry`.
     # return impl.WithGeometry(
-    #     reduced_topological_space,
+    #     span_topological_space,
     #     mesh
     # )
 
-    reduced_space = impl.WithGeometry(
-        reduced_topological_space,
+    span_space = impl.WithGeometry(
+        span_topological_space,
         mesh
     )
 
@@ -459,8 +459,8 @@ def ReducedFunctionSpace(function_space, W, name=None,*, bcs=None):
         for bc in bcs:
             check_homogeneous_basis(
                 function_space,
-                reduced_topological_space.W,
+                span_topological_space.W,
                 bc
             )
 
-    return reduced_space
+    return span_space

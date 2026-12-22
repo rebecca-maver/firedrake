@@ -22,7 +22,7 @@ from firedrake.ufl_expr import extract_domains
 from firedrake.bcs import DirichletBC, EquationBC, EquationBCSplit
 from firedrake.exceptions import MismatchingFunctionSpaceError
 from firedrake.matrix import MatrixBase, Matrix, ImplicitMatrix
-from firedrake.functionspaceimpl import is_mixed, ReducedFunctionSpace
+from firedrake.functionspaceimpl import is_mixed, SpanFunctionSpace
 from firedrake.interpolation import get_interpolator, get_runtime_tabulation_coordinates, SameMeshInterpolator
 from firedrake.pack import pack, modified_lgmaps
 from firedrake.petsc import PETSc, local_submat
@@ -150,40 +150,40 @@ def assemble(expr, *args, **kwargs):
     # .assemble() performs the actual assembly, and may be called multiple times with different output tensors.
     return get_assembler(expr, *args, **kwargs).assemble(**assemble_kwargs)
 
-def _is_reduced_space(obj):
-    """Return whether an object belongs to a reduced function space."""
+def _is_span_space(obj):
+    """Return whether an object belongs to a span function space."""
 
     V = obj.function_space()
 
-    # Both ordinary and reduced function spaces share the same geometry, so
-    # inspect the topological space to identify reduced spaces.
-    return isinstance(V.topological, ReducedFunctionSpace)
+    # Both ordinary and span function spaces share the same geometry, so
+    # inspect the topological space to identify span spaces.
+    return isinstance(V.topological, SpanFunctionSpace)
 
 
-def _is_mixed_reduced_space(obj):
-    """Return whether an object belongs to a mixed product of reduced spaces."""
+def _is_mixed_span_space(obj):
+    """Return whether an object belongs to a mixed product of span spaces."""
 
     V = obj.function_space()
     return (
         isinstance(V.topological, firedrake.functionspaceimpl.MixedFunctionSpace)
-        and V.topological._is_product_of_reduced_spaces()
+        and V.topological._is_product_of_span_spaces()
     )
 
 
 @dataclass(frozen=True)
-class _MixedReducedTransformation:
-    """Symbolic lowering metadata for a mixed reduced argument."""
+class _MixedSpanTransformation:
+    """Symbolic lowering metadata for a mixed span argument."""
 
-    reduced_space: object
+    span_space: object
     num_fields: int
 
     @property
     def W(self):
-        return self.reduced_space.W
+        return self.span_space.W
 
 
 def _ambient_space(V):
-    """Recover the ambient geometric space of a ReducedFunctionSpace."""
+    """Recover the ambient geometric space of a SpanFunctionSpace."""
 
     return firedrake.functionspaceimpl.WithGeometry(
         V.topological.function_space,
@@ -192,43 +192,43 @@ def _ambient_space(V):
 
 
 def _ambient_mixed_space(V):
-    """Recover the ambient mixed space corresponding to a reduced product."""
+    """Recover the ambient mixed space corresponding to a span product."""
 
     mixed = V.topological
-    if not mixed._is_product_of_reduced_spaces():
+    if not mixed._is_product_of_span_spaces():
         raise NotImplementedError(
-            "Mixed ReducedFunctionSpace arguments must be products of reduced spaces."
+            "Mixed SpanFunctionSpace arguments must be products of span spaces."
         )
 
     ambient_spaces = []
     for space, mesh in zip(mixed._orig_spaces, V.mesh(), strict=True):
-        reduced = (
-            space.reduced_space
-            if isinstance(space, firedrake.functionspaceimpl.ProxyReducedFunctionSpace)
+        span = (
+            space.span_space
+            if isinstance(space, firedrake.functionspaceimpl.ProxySpanFunctionSpace)
             else space
         )
         ambient_spaces.append(
-            firedrake.functionspaceimpl.WithGeometry(reduced.function_space, mesh)
+            firedrake.functionspaceimpl.WithGeometry(span.function_space, mesh)
         )
     return firedrake.MixedFunctionSpace(tuple(ambient_spaces))
 
 
-def _lower_reduced_arguments(form):
+def _lower_span_arguments(form):
     """
-    Replace ReducedFunctionSpace arguments with ambient-space arguments.
+    Replace SpanFunctionSpace arguments with ambient-space arguments.
 
-    V: reduced function space V_r
-    reduced: internal topological representation of the reduced function space
-    reduced.function_space: ambient topological function space
+    V: span function space V_r
+    span: internal topological representation of the span function space
+    span.function_space: ambient topological function space
     ambient_space: ambient geometric function space V_h
-    reduced.W: projection matrix W
+    span.W: projection matrix W
 
-    After the for loop, we have a dictionary recording how ReducedFunctionSpace arguments should be mapped to their ambient counterparts
+    After the for loop, we have a dictionary recording how SpanFunctionSpace arguments should be mapped to their ambient counterparts
     e.g. replacements - {vr = vh, ur = uh}
-    ReducedFunctionSpace arguments are now in the original FE space. We store the relationship between spaces in transformations = []
+    SpanFunctionSpace arguments are now in the original FE space. We store the relationship between spaces in transformations = []
     e.g. transformations = [W_test, W_trial]
     """
-    # Dictionary stores pairs of symbolic UFL objects, mapping the original ReducedFunctionSpace argument (test/trial function) to
+    # Dictionary stores pairs of symbolic UFL objects, mapping the original SpanFunctionSpace argument (test/trial function) to
     #  reconstructed ambient argument.
     replacements = {}
     transformations = []
@@ -238,10 +238,10 @@ def _lower_reduced_arguments(form):
         # Retrieves the geometric function space associated with the argument
         V = argument.function_space()
 
-        if _is_reduced_space(argument):
+        if _is_span_space(argument):
 
-            # Internal reduced-space object
-            reduced = V.topological
+            # Internal span-space object
+            span = V.topological
 
             # This reattaches the original mesh geometry to the ambient topological space
             # V.mesh() provides the original mesh geometry.
@@ -252,27 +252,27 @@ def _lower_reduced_arguments(form):
                 function_space=ambient_space
             )
 
-            # Constructs a dictionary mapping the ReducedFunctionSpace argument to its ambient-space counterpart
+            # Constructs a dictionary mapping the SpanFunctionSpace argument to its ambient-space counterpart
             replacements[argument] = ambient_argument
 
             # This records the projection associated with each argument
             # The information determines when to left/right project
-            transformations.append(reduced.W)
+            transformations.append(span.W)
 
-        elif _is_mixed_reduced_space(argument):
+        elif _is_mixed_span_space(argument):
             mixed = V.topological
-            reduced = mixed._orig_spaces[0]
+            span = mixed._orig_spaces[0]
             if isinstance(
-                reduced,
-                firedrake.functionspaceimpl.ProxyReducedFunctionSpace,
+                span,
+                firedrake.functionspaceimpl.ProxySpanFunctionSpace,
             ):
-                reduced = reduced.reduced_space
+                span = span.span_space
 
             replacements[argument] = argument.reconstruct(
                 function_space=_ambient_mixed_space(V)
             )
             transformations.append(
-                _MixedReducedTransformation(reduced, len(mixed._orig_spaces))
+                _MixedSpanTransformation(span, len(mixed._orig_spaces))
             )
 
         else:
@@ -288,10 +288,10 @@ def _lower_reduced_arguments(form):
     return ambient_form, tuple(transformations)
 
 
-def _lower_reduced_coefficients(form):
+def _lower_span_coefficients(form):
     """
-    Replace ReducedFunctionSpace coefficients with ambient Functions.
-    Coordinate transformation so that the reduced function is expressed in N coordinates
+    Replace SpanFunctionSpace coefficients with ambient Functions.
+    Coordinate transformation so that the span function is expressed in N coordinates
     For nonlinear residuals and Jacobians, we need the ability to embed the solution in the ambient space
     so that the residuals can be evaluated using updated solution values. With linear problems just projection
     at the assembly level suffices.
@@ -307,14 +307,14 @@ def _lower_reduced_coefficients(form):
 
         V = coefficient.function_space()
 
-        if _is_mixed_reduced_space(coefficient):
+        if _is_mixed_span_space(coefficient):
             mixed = V.topological
-            reduced = mixed._orig_spaces[0]
+            span = mixed._orig_spaces[0]
             if isinstance(
-                reduced,
-                firedrake.functionspaceimpl.ProxyReducedFunctionSpace,
+                span,
+                firedrake.functionspaceimpl.ProxySpanFunctionSpace,
             ):
-                reduced = reduced.reduced_space
+                span = span.span_space
 
             ambient_coefficient = firedrake.Function(_ambient_mixed_space(V))
             replacements[coefficient] = ambient_coefficient
@@ -322,14 +322,14 @@ def _lower_reduced_coefficients(form):
                 (
                     coefficient,
                     ambient_coefficient,
-                    _MixedReducedTransformation(reduced, len(mixed._orig_spaces)),
+                    _MixedSpanTransformation(span, len(mixed._orig_spaces)),
                 )
             )
             continue
 
-        if _is_reduced_space(coefficient):
+        if _is_span_space(coefficient):
 
-            reduced = V.topological
+            span = V.topological
 
             # Recover the ambient geometric space.
             ambient_space = _ambient_space(V)
@@ -347,7 +347,7 @@ def _lower_reduced_coefficients(form):
                 (
                     coefficient, # dimension r
                     ambient_coefficient, # dimension N
-                    reduced.W # N x r
+                    span.W # N x r
                 )
             )
 
@@ -356,56 +356,56 @@ def _lower_reduced_coefficients(form):
     return ambient_form, tuple(coefficient_pairs)
 
 
-def _restrict_reduced_vector(ambient_coefficient, reduced_coefficient, W):
+def _restrict_span_vector(ambient_coefficient, span_coefficient, W):
     """Apply one transpose basis matrix to an ambient residual field."""
 
     with ambient_coefficient.dat.vec_ro as ambient_vec:
-        with reduced_coefficient.dat.vec_wo as reduced_vec:
-            expected_shape = (ambient_vec.getSize(), reduced_vec.getSize())
+        with span_coefficient.dat.vec_wo as span_vec:
+            expected_shape = (ambient_vec.getSize(), span_vec.getSize())
             if W.getSize() != expected_shape:
-                raise ValueError("Incorrect reduced residual field size.")
-            W.multTranspose(ambient_vec, reduced_vec)
+                raise ValueError("Incorrect span residual field size.")
+            W.multTranspose(ambient_vec, span_vec)
 
 
-def _update_reduced_coefficients(coefficient_pairs):
+def _update_span_coefficients(coefficient_pairs):
     """Embed coefficients and return the number of PETSc basis multiplies."""
 
     embeddings = 0
     for coefficient, ambient_coefficient, transformation in coefficient_pairs:
-        if isinstance(transformation, _MixedReducedTransformation):
+        if isinstance(transformation, _MixedSpanTransformation):
             if (
                 len(coefficient.subfunctions) != transformation.num_fields
                 or len(ambient_coefficient.subfunctions) != transformation.num_fields
             ):
-                raise ValueError("Incorrect mixed reduced coefficient field count.")
-            for reduced_field, ambient_field in zip(
+                raise ValueError("Incorrect mixed span coefficient field count.")
+            for span_field, ambient_field in zip(
                 coefficient.subfunctions,
                 ambient_coefficient.subfunctions,
                 strict=True,
             ):
-                _embed_reduced_vector(reduced_field, ambient_field, transformation.W)
+                _embed_span_vector(span_field, ambient_field, transformation.W)
                 embeddings += 1
         else:
-            _embed_reduced_vector(coefficient, ambient_coefficient, transformation)
+            _embed_span_vector(coefficient, ambient_coefficient, transformation)
             embeddings += 1
     return embeddings
 
 
-def _embed_reduced_vector(coefficient, ambient_coefficient, W):
-    """Apply one PETSc basis matrix to a reduced field coefficient."""
+def _embed_span_vector(coefficient, ambient_coefficient, W):
+    """Apply one PETSc basis matrix to a span field coefficient."""
 
-    with coefficient.dat.vec_ro as reduced_vec:
+    with coefficient.dat.vec_ro as span_vec:
         with ambient_coefficient.dat.vec_wo as ambient_vec:
-            expected_shape = (ambient_vec.getSize(), reduced_vec.getSize())
+            expected_shape = (ambient_vec.getSize(), span_vec.getSize())
             if W.getSize() != expected_shape:
-                raise ValueError("Incorrect reduced coefficient size.")
-            W.mult(reduced_vec, ambient_vec)
+                raise ValueError("Incorrect span coefficient size.")
+            W.mult(span_vec, ambient_vec)
 
 
 def _mixed_field_count(argument, transformation):
     """Number of field blocks represented by an argument transformation."""
 
-    if isinstance(transformation, _MixedReducedTransformation):
+    if isinstance(transformation, _MixedSpanTransformation):
         return transformation.num_fields
     V = argument.function_space()
     return len(V.topological) if is_mixed(V) else 1
@@ -414,11 +414,11 @@ def _mixed_field_count(argument, transformation):
 def _field_basis(transformation, field):
     """Basis matrix for a field, or None when that field is untransformed."""
 
-    if isinstance(transformation, _MixedReducedTransformation):
+    if isinstance(transformation, _MixedSpanTransformation):
         return transformation.W
     if field:
         if transformation is not None:
-            raise ValueError("A scalar reduced transformation has one field.")
+            raise ValueError("A scalar span transformation has one field.")
         return None
     return transformation
 
@@ -483,7 +483,7 @@ def _write_projected_block(output, block, row_offset, col_offset,
         local_end = end - row_offset - block_start
         if local_start < 0 or local_end > local_rows.shape[0]:
             raise ValueError(
-                "Projected block row ownership does not match the reduced layout."
+                "Projected block row ownership does not match the span layout."
             )
         rows = numpy.arange(start, end, dtype=PETSc.IntType)
         values = local_rows[local_start:local_end, :col_size]
@@ -497,33 +497,33 @@ def get_form_assembler(form: ufl.form.Form | ufl.ZeroBaseForm | ufl.Interpolate 
     """Construct the assembler for the rank of ``form``, forwarding the options it takes."""
 
 
-    has_reduced_arguments = any(
-        _is_reduced_space(argument) or _is_mixed_reduced_space(argument)
+    has_span_arguments = any(
+        _is_span_space(argument) or _is_mixed_span_space(argument)
         for argument in form.arguments()
     )
 
-    has_reduced_coefficients = (
+    has_span_coefficients = (
         isinstance(form, ufl.Form)
         and any(
-            _is_reduced_space(coefficient) or _is_mixed_reduced_space(coefficient)
+            _is_span_space(coefficient) or _is_mixed_span_space(coefficient)
             for coefficient in form.coefficients()
             if isinstance(coefficient, firedrake.Function)
         )
     )
 
-    if has_reduced_arguments or has_reduced_coefficients:
+    if has_span_arguments or has_span_coefficients:
 
         if not isinstance(form, ufl.Form):
             raise NotImplementedError(
-                "Only ordinary UFL forms on ReducedFunctionSpace are supported."
+                "Only ordinary UFL forms on SpanFunctionSpace are supported."
             )
 
         if args:
             raise NotImplementedError(
-                "Positional ReducedFunctionSpace assembly options are not supported."
+                "Positional SpanFunctionSpace assembly options are not supported."
             )
 
-        return ReducedAssembler(form, **kwargs)
+        return SpanAssembler(form, **kwargs)
 
 
     diagonal = kwargs.pop("diagonal", False)
@@ -710,7 +710,7 @@ class AbstractFormAssembler(abc.ABC):
 ###############################################################################################################################################################################################################
 
 
-class ReducedAssembler(AbstractFormAssembler):
+class SpanAssembler(AbstractFormAssembler):
     """Assemble variational forms on basis-defined subspaces.
 
     Assembly is performed on the ambient finite element
@@ -718,7 +718,7 @@ class ReducedAssembler(AbstractFormAssembler):
 
     Supports scalar and mixed linear/bilinear forms on basis-defined
     subspaces with rank-zero coefficient ownership. Mixed ambient bilinear
-    forms use PETSc NEST storage with AIJ blocks; projected reduced matrices
+    forms use PETSc NEST storage with AIJ blocks; projected span matrices
     use PETSc DENSE storage. A shared basis is applied independently to each
     mixed field and block.
     """
@@ -728,7 +728,7 @@ class ReducedAssembler(AbstractFormAssembler):
         # This executes the constructor belonging to AbstractFormAssembler
         # Consists of existing Firedrake attributes
         super().__init__(
-            form, # Original reduced variational form
+            form, # Original span variational form
             bcs=kwargs.get("bcs"),
             form_compiler_parameters=kwargs.get(
                 "form_compiler_parameters"
@@ -741,37 +741,37 @@ class ReducedAssembler(AbstractFormAssembler):
         # Check for unsupported assembly options.
         if self._bcs:
             raise NotImplementedError(
-                "Boundary conditions on ReducedFunctionSpace are not supported."
+                "Boundary conditions on SpanFunctionSpace are not supported."
             )
 
         if kwargs.get("diagonal", False):
             raise NotImplementedError(
-                "Diagonal ReducedFunctionSpace assembly is not supported."
+                "Diagonal SpanFunctionSpace assembly is not supported."
             )
 
-        has_mixed_reduced_arguments = any(
-            _is_mixed_reduced_space(argument) for argument in form.arguments()
+        has_mixed_span_arguments = any(
+            _is_mixed_span_space(argument) for argument in form.arguments()
         )
         # Firedrake's nonlinear solver supplies its default "aij" value even
-        # when the reduced assembler must choose its own ambient NEST layout.
+        # when the span assembler must choose its own ambient NEST layout.
         allowed_mat_types = (
             (None, "aij", "nest")
-            if has_mixed_reduced_arguments
+            if has_mixed_span_arguments
             else (None, "aij")
         )
         if (
-            has_mixed_reduced_arguments
+            has_mixed_span_arguments
             and kwargs.get("sub_mat_type") not in (None, "aij")
         ):
             raise NotImplementedError(
-                "Mixed reduced ambient matrix blocks currently require AIJ storage."
+                "Mixed span ambient matrix blocks currently require AIJ storage."
             )
         if kwargs.get("mat_type") not in allowed_mat_types:
             raise NotImplementedError(
-                "Mixed reduced bilinear assembly uses an ambient NEST matrix "
-                "with AIJ blocks and returns a dense reduced matrix."
-                if has_mixed_reduced_arguments
-                else "Only explicit ReducedFunctionSpace assembly is supported."
+                "Mixed span bilinear assembly uses an ambient NEST matrix "
+                "with AIJ blocks and returns a dense span matrix."
+                if has_mixed_span_arguments
+                else "Only explicit SpanFunctionSpace assembly is supported."
             )
 
         # These options affect numerical assembly, so retain them for the
@@ -786,9 +786,9 @@ class ReducedAssembler(AbstractFormAssembler):
         (
             ambient_form,
             self._transformations
-        ) = _lower_reduced_arguments(form)
-        self._has_mixed_reduced_arguments = any(
-            isinstance(transformation, _MixedReducedTransformation)
+        ) = _lower_span_arguments(form)
+        self._has_mixed_span_arguments = any(
+            isinstance(transformation, _MixedSpanTransformation)
             for transformation in self._transformations
         )
 
@@ -796,7 +796,7 @@ class ReducedAssembler(AbstractFormAssembler):
         (
             self._ambient_form,
             self._coefficient_pairs
-        ) = _lower_reduced_coefficients(ambient_form)
+        ) = _lower_span_coefficients(ambient_form)
 
         self._rank = len(form.arguments())
 
@@ -809,7 +809,7 @@ class ReducedAssembler(AbstractFormAssembler):
         }
 
         if self._rank == 2:
-            if self._has_mixed_reduced_arguments:
+            if self._has_mixed_span_arguments:
                 ambient_kwargs["mat_type"] = "nest"
                 ambient_kwargs["sub_mat_type"] = "aij"
             else:
@@ -843,7 +843,7 @@ class ReducedAssembler(AbstractFormAssembler):
             self._assembly_stats[name] = 0
 
     def allocate(self):
-        """Allocate storage for the assembled ReducedFunctionSpace tensor."""
+        """Allocate storage for the assembled SpanFunctionSpace tensor."""
 
         if self._rank == 0:
                     return self._ambient_assembler.allocate()
@@ -889,14 +889,14 @@ class ReducedAssembler(AbstractFormAssembler):
         else:
 
             raise NotImplementedError(
-                "Unsupported ReducedFunctionSpace form rank."
+                "Unsupported SpanFunctionSpace form rank."
             )
 
 
 
     def _assemble_mixed_bilinear(self, ambient_tensor, tensor,
                                  test_transformation, trial_transformation):
-        """Project an ambient NEST matrix blockwise into one dense reduced matrix."""
+        """Project an ambient NEST matrix blockwise into one dense span matrix."""
 
         if not isinstance(tensor, Matrix):
             raise TypeError("Expected a Firedrake Matrix.")
@@ -906,11 +906,11 @@ class ReducedAssembler(AbstractFormAssembler):
             for argument in self._form.arguments()
         )
         if output.getType() not in ("seqdense", "mpidense"):
-            raise TypeError("Mixed reduced output matrices must use PETSc DENSE storage.")
+            raise TypeError("Mixed span output matrices must use PETSc DENSE storage.")
         if output.getSize() != expected_shape:
-            raise ValueError("Incorrect mixed ReducedFunctionSpace matrix shape.")
+            raise ValueError("Incorrect mixed SpanFunctionSpace matrix shape.")
         if tensor.arguments() != self._form.arguments():
-            raise ValueError("Incorrect mixed ReducedFunctionSpace matrix arguments.")
+            raise ValueError("Incorrect mixed SpanFunctionSpace matrix arguments.")
 
         ambient = ambient_tensor.petscmat
         row_argument, col_argument = self._form.arguments()
@@ -918,7 +918,7 @@ class ReducedAssembler(AbstractFormAssembler):
         ncols = _mixed_field_count(col_argument, trial_transformation)
         if ambient.getType() != "nest":
             raise TypeError(
-                "Mixed reduced ambient bilinear assembly requires PETSc NEST storage."
+                "Mixed span ambient bilinear assembly requires PETSc NEST storage."
             )
 
         output.zeroEntries()
@@ -937,7 +937,7 @@ class ReducedAssembler(AbstractFormAssembler):
         for size in col_sizes:
             col_offsets.append(col_offsets[-1] + size)
         if (row_offsets[-1], col_offsets[-1]) != expected_shape:
-            raise ValueError("Reduced field dimensions do not match the mixed matrix layout.")
+            raise ValueError("Span field dimensions do not match the mixed matrix layout.")
 
         for i in range(nrows):
             for j in range(ncols):
@@ -985,23 +985,23 @@ class ReducedAssembler(AbstractFormAssembler):
 
         if not needs_zeroing:
             raise NotImplementedError(
-                "Accumulating ReducedFunctionSpace assembly is not supported."
+                "Accumulating SpanFunctionSpace assembly is not supported."
             )
 
         if weight != 1.0:
             raise NotImplementedError(
-                "Weighted ReducedFunctionSpace assembly is not supported."
+                "Weighted SpanFunctionSpace assembly is not supported."
             )
 
         if access != op3.INC:
             raise NotImplementedError(
-                "Non-default ReducedFunctionSpace assembly access is not supported."
+                "Non-default SpanFunctionSpace assembly access is not supported."
             )
 
         # Update the physical representations of all
-        # ReducedFunctionSpace coefficient functions.
+        # SpanFunctionSpace coefficient functions.
         self._assembly_stats["coefficient_embedding_calls"] += (
-            _update_reduced_coefficients(self._coefficient_pairs)
+            _update_span_coefficients(self._coefficient_pairs)
         )
 
         # Scalar functionals require no output transformation.
@@ -1031,42 +1031,42 @@ class ReducedAssembler(AbstractFormAssembler):
             expected_space = test.function_space().dual()
             if tensor.function_space() != expected_space:
                 raise ValueError(
-                    "Incorrect ReducedFunctionSpace cofunction space."
+                    "Incorrect SpanFunctionSpace cofunction space."
                 )
 
-            if isinstance(W_test, _MixedReducedTransformation):
+            if isinstance(W_test, _MixedSpanTransformation):
                 ambient_fields = ambient_tensor.subfunctions
-                reduced_fields = tensor.subfunctions
+                span_fields = tensor.subfunctions
                 if (
                     len(ambient_fields) != W_test.num_fields
-                    or len(reduced_fields) != W_test.num_fields
+                    or len(span_fields) != W_test.num_fields
                 ):
-                    raise ValueError("Incorrect mixed reduced residual field count.")
-                for ambient_field, reduced_field in zip(
-                    ambient_fields, reduced_fields, strict=True
+                    raise ValueError("Incorrect mixed span residual field count.")
+                for ambient_field, span_field in zip(
+                    ambient_fields, span_fields, strict=True
                 ):
                     self._assembly_stats["vector_projection_calls"] += 1
-                    _restrict_reduced_vector(
-                        ambient_field, reduced_field, W_test.W
+                    _restrict_span_vector(
+                        ambient_field, span_field, W_test.W
                     )
                 return tensor
 
             # Restrict the ambient residual using the transpose basis action.
             with ambient_tensor.dat.vec_ro as ambient_vec:
-                with tensor.dat.vec_wo as reduced_vec:
+                with tensor.dat.vec_wo as span_vec:
                     expected_size = (
                         W_test.getSize()[1] if W_test is not None
                         else ambient_vec.getSize()
                     )
-                    if reduced_vec.getSize() != expected_size:
+                    if span_vec.getSize() != expected_size:
                         raise ValueError(
-                            "Incorrect ReducedFunctionSpace vector size."
+                            "Incorrect SpanFunctionSpace vector size."
                         )
                     if W_test is not None:
                         self._assembly_stats["vector_projection_calls"] += 1
-                        W_test.multTranspose(ambient_vec, reduced_vec)
+                        W_test.multTranspose(ambient_vec, span_vec)
                     else:
-                        ambient_vec.copy(result=reduced_vec)
+                        ambient_vec.copy(result=span_vec)
 
 
         #Bilinear form assembly
@@ -1075,7 +1075,7 @@ class ReducedAssembler(AbstractFormAssembler):
 
             W_test, W_trial = self._transformations
 
-            if self._has_mixed_reduced_arguments:
+            if self._has_mixed_span_arguments:
                 self._assemble_mixed_bilinear(
                     ambient_tensor, tensor, W_test, W_trial
                 )
@@ -1092,11 +1092,11 @@ class ReducedAssembler(AbstractFormAssembler):
             )
             if petscmat.getSize() != expected_shape:
                 raise ValueError(
-                    "Incorrect ReducedFunctionSpace matrix shape."
+                    "Incorrect SpanFunctionSpace matrix shape."
                 )
             if tensor.arguments() != self._form.arguments():
                 raise ValueError(
-                    "Incorrect ReducedFunctionSpace matrix argument spaces."
+                    "Incorrect SpanFunctionSpace matrix argument spaces."
                 )
 
             ambient_mat = ambient_tensor.petscmat
@@ -1122,7 +1122,7 @@ class ReducedAssembler(AbstractFormAssembler):
                 else:
                     projected = ambient_mat.copy()
 
-                # Reduced output tensors are currently dense Firedrake matrices.
+                # Span output tensors are currently dense Firedrake matrices.
                 # PETSc performs the transformations; copy the final entries
                 # into the tensor allocated by the Firedrake assembler.
                 dense = projected.copy()
@@ -1150,7 +1150,7 @@ class ReducedAssembler(AbstractFormAssembler):
         else:
 
             raise NotImplementedError(
-                "Unsupported ReducedFunctionSpace form rank."
+                "Unsupported SpanFunctionSpace form rank."
             )
 
         return tensor

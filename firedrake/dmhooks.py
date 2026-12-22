@@ -54,15 +54,15 @@ def get_function_space(dm):
     :raises RuntimeError: if no function space was found.
     """
 
-    reduced_ref = dm.getAttr("__reduced_space_ref__")
+    span_ref = dm.getAttr("__span_space_ref__")
 
-    if reduced_ref is not None:
+    if span_ref is not None:
 
-        V = reduced_ref() # Retreives the original object from the weak reference
+        V = span_ref() # Retreives the original object from the weak reference
 
         if V is None:
             raise RuntimeError(
-                "The ReducedFunctionSpace associated with this DM "
+                "The SpanFunctionSpace associated with this DM "
                 "no longer exists."
             )
 
@@ -103,13 +103,13 @@ def set_function_space(dm, V):
     """
 
 
-    from firedrake.functionspaceimpl import ReducedFunctionSpace
+    from firedrake.functionspaceimpl import SpanFunctionSpace
 
-    # Weak reference to the geometric reduced-space object
-    if isinstance(V.topological, ReducedFunctionSpace):
+    # Weak reference to the geometric span-space object
+    if isinstance(V.topological, SpanFunctionSpace):
 
         dm.setAttr(
-            "__reduced_space_ref__",
+            "__span_space_ref__",
             weakref.ref(V)
         )
 

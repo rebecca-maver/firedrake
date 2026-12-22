@@ -616,11 +616,11 @@ class WithGeometryBase:
 
         if (
             isinstance(V_parent.topological, MixedFunctionSpace)
-            and V_parent.topological._is_product_of_reduced_spaces()
+            and V_parent.topological._is_product_of_span_spaces()
         ):
             if mesh is not None or element is not None or kwargs:
                 raise NotImplementedError(
-                    "Reconstructing mixed reduced spaces with a changed mesh "
+                    "Reconstructing mixed span spaces with a changed mesh "
                     "or element is not implemented."
                 )
             from firedrake.functionspace import (
@@ -648,13 +648,13 @@ class WithGeometryBase:
         if len(kwargs) > 0 or element.cell != cell:
             element = element.reconstruct(cell=cell, **kwargs)
 
-        # Reduced spaces need their basis matrix as well as the ambient
+        # Span spaces need their basis matrix as well as the ambient
         # finite element space when they are reconstructed. The generic
         # factory below creates an ordinary FunctionSpace and would discard W.
-        if isinstance(V_parent.topological, ReducedFunctionSpace):
-            reduced_topological = V_parent.topological
+        if isinstance(V_parent.topological, SpanFunctionSpace):
+            span_topological = V_parent.topological
             ambient_space = WithGeometry(
-                reduced_topological.function_space,
+                span_topological.function_space,
                 V_parent.mesh(),
             )
             reconstructed_ambient = ambient_space.reconstruct(
@@ -664,11 +664,11 @@ class WithGeometryBase:
                 **kwargs,
             )
             from firedrake.functionspace import (
-                ReducedFunctionSpace as make_reduced_space,
+                SpanFunctionSpace as make_span_space,
             )
-            return make_reduced_space(
+            return make_span_space(
                 reconstructed_ambient,
-                reduced_topological.W,
+                span_topological.W,
                 name=name,
             )
 
@@ -1993,7 +1993,7 @@ def _as_petsc_basis_matrix(W, function_space):
             "the parent function space dimension."
         )
     if values.shape[1] == 0:
-        raise ValueError("Invalid reduced dimension.")
+        raise ValueError("Invalid span dimension.")
 
     ambient_vec = function_space.template_vec
     local_rows = ambient_vec.getLocalSize()
@@ -2032,13 +2032,13 @@ def check_homogeneous_basis(V, W, bc, atol=1.0e-12):
     r = W.getSize()[1]
     try:
         for j in range(r):
-            # Construct the j-th canonical reduced vector.
+            # Construct the j-th canonical span vector.
             e.set(0)
             start, end = e.getOwnershipRange()
             if start <= j < end:
                 e.setValue(j, 1.0)
             e.assemble()
-            # Reconstruct the j-th reduced basis function.
+            # Reconstruct the j-th span basis function.
             with mode.dat.vec_wo as vec:
                 W.mult(e, vec)
             # Apply the homogeneous boundary condition to a copy.
@@ -2063,7 +2063,7 @@ def check_homogeneous_basis(V, W, bc, atol=1.0e-12):
         e.destroy()
     return True
 
-class ReducedFunctionSpace(FunctionSpace):
+class SpanFunctionSpace(FunctionSpace):
     r"""A basis-defined subspace of an existing function space.
 
     The columns of W represent functions in the original
@@ -2075,7 +2075,7 @@ class ReducedFunctionSpace(FunctionSpace):
     own independent coefficient representation.
 
     This is an experimental implementation supporting real-valued scalar
-    spaces when the reduced columns are owned by a single MPI rank.
+    spaces when the span columns are owned by a single MPI rank.
     """
 
     def __init__(self, function_space, W, name=None):
@@ -2102,7 +2102,7 @@ class ReducedFunctionSpace(FunctionSpace):
             )
 
         if not 0 < columns <= rows:
-            raise ValueError("Invalid reduced dimension.")
+            raise ValueError("Invalid span dimension.")
 
         ambient_vec = function_space.template_vec
         local_row_layout_matches = (
@@ -2124,7 +2124,7 @@ class ReducedFunctionSpace(FunctionSpace):
                 or local_column_sizes[0] != columns
                 or column_ranges[0] != (0, columns)):
             raise ValueError(
-                "All reduced columns of W must be owned by rank zero."
+                "All span columns of W must be owned by rank zero."
             )
         self._coefficient_root = column_owners[0]
 
@@ -2149,12 +2149,12 @@ class ReducedFunctionSpace(FunctionSpace):
         if not gram_is_orthonormal:
             raise ValueError("The columns of W must be orthonormal.")
 
-        # Store the reduced dimension.
-        self._reduced_dim = columns
+        # Store the span dimension.
+        self._span_dim = columns
 
         # Use the same symbolic label on every rank.
         local_label = (
-            f"reduced_{id(self)}"
+            f"span_{id(self)}"
             if self.comm.rank == self._coefficient_root else None
         )
         self._label = self.comm.bcast(
@@ -2168,8 +2168,8 @@ class ReducedFunctionSpace(FunctionSpace):
         )
 
     def dim(self):
-        """Return the number of independent reduced coefficients."""
-        return self._reduced_dim
+        """Return the number of independent span coefficients."""
+        return self._span_dim
 
     def __eq__(self, other):
         return self is other
@@ -2182,34 +2182,34 @@ class ReducedFunctionSpace(FunctionSpace):
 
     def __repr__(self):
         return (
-            f"ReducedFunctionSpace("
+            f"SpanFunctionSpace("
             f"{self.function_space!r}, "
-            f"reduced_dim={self.dim()})"
+            f"span_dim={self.dim()})"
         )
 
     @property
     def plex_axes(self):
         raise NotImplementedError(
-            "Mesh-based ReducedFunctionSpace axes are not implemented."
+            "Mesh-based SpanFunctionSpace axes are not implemented."
         )
 
     @property
     def nodal_axes(self):
         raise NotImplementedError(
-            "Nodal ReducedFunctionSpace axes are not implemented."
+            "Nodal SpanFunctionSpace axes are not implemented."
         )
 
     @property
     def dm_axes(self):
         raise NotImplementedError(
-            "Mesh-based ReducedFunctionSpace DM axes are not implemented."
+            "Mesh-based SpanFunctionSpace DM axes are not implemented."
         )
 
     @cached_property
     def axes(self):
-        """Data layout of the independent ReducedFunctionSpace coefficients."""
+        """Data layout of the independent SpanFunctionSpace coefficients."""
 
-        # For scalar ReducedFunctionSpace, we only require one organisation of the data, so we can return a single axis tree.
+        # For scalar SpanFunctionSpace, we only require one organisation of the data, so we can return a single axis tree.
         return op3.AxisTree(
             self.coefficient_axis,
             comm=self.comm
@@ -2217,23 +2217,23 @@ class ReducedFunctionSpace(FunctionSpace):
 
     @cached_property
     def template_vec(self):
-        """PETSc vector template for the ReducedFunctionSpace coefficients."""
+        """PETSc vector template for the SpanFunctionSpace coefficients."""
 
         return self.axes.template_vec(())
 
     @cached_property
     def coefficient_axis(self):
-        """Axis describing the independent ReducedFunctionSpace coefficients."""
+        """Axis describing the independent SpanFunctionSpace coefficients."""
 
         # A cached property calculate its value once and stores it on the object
-        # The basis is fixed, the coefficient axis does not need to change during the lifetime of ReducedFunctionSpace.
+        # The basis is fixed, the coefficient axis does not need to change during the lifetime of SpanFunctionSpace.
         return op3.Axis(
             op3.AxisComponent(
-                self._reduced_dim,
+                self._span_dim,
                 None,
                 sf=op3.single_star_sf(
                     self.comm,
-                    self._reduced_dim,
+                    self._span_dim,
                     root=self._coefficient_root
                 )
             ),
@@ -2241,9 +2241,9 @@ class ReducedFunctionSpace(FunctionSpace):
         )
 
     @cached_property
-    def _reduced_dm(self):
-        """PETSc DM for the independent ReducedFunctionSpace coefficients."""
-        # Cached because we want each internal ReducedFunctionSpace object to have its own persistent DM
+    def _span_dm(self):
+        """PETSc DM for the independent SpanFunctionSpace coefficients."""
+        # Cached because we want each internal SpanFunctionSpace object to have its own persistent DM
         # This does not support a lot of Firedrake features, like mesh refinement, interpolation etc
         # More callbacks need to be implemented for Irksome support
         # This creates a PETSc DM whose behaviour can be specificed programmatically
@@ -2260,7 +2260,7 @@ class ReducedFunctionSpace(FunctionSpace):
 
     @cached_property
     def field_ises(self):
-        """Global indices of the single ReducedFunctionSpace field."""
+        """Global indices of the single SpanFunctionSpace field."""
 
         column_start, column_end = self.W.getOwnershipRangeColumn()
         iset = PETSc.IS().createStride(
@@ -2273,9 +2273,9 @@ class ReducedFunctionSpace(FunctionSpace):
         return (iset,)
 
     def _dm(self):
-        """Return the algebraic DM associated with this ReducedFunctionSpace."""
+        """Return the algebraic DM associated with this SpanFunctionSpace."""
 
-        return self._reduced_dm
+        return self._span_dm
 
     def collapse(self):
         return self
@@ -2394,28 +2394,28 @@ class MixedFunctionSpace(AbstractFunctionSpace):
             axis_tree, unindexed=unindexed, targets=targets
         )
 
-    def _is_product_of_reduced_spaces(self):
+    def _is_product_of_span_spaces(self):
         return all(
-            isinstance(space, (ReducedFunctionSpace, ProxyReducedFunctionSpace))
+            isinstance(space, (SpanFunctionSpace, ProxySpanFunctionSpace))
             for space in self._orig_spaces
         )
 
     @cached_property_until_mesh_topology_changes
     @_dof_dset_cached
     def axes(self):
-        if not self._is_product_of_reduced_spaces():
+        if not self._is_product_of_span_spaces():
             return super().axes
 
-        # Reduced coefficients are algebraic, not mesh nodal values. Give each
+        # Span coefficients are algebraic, not mesh nodal values. Give each
         # mixed field its own child coefficient axis while retaining the
-        # rank-zero ownership from the shared reduced basis space.
+        # rank-zero ownership from the shared span basis space.
         axis_tree = op3.AxisTree(self.field_axis, comm=self.comm)
         for field_component, subspace in zip(
             self.field_axis.components, self._orig_spaces, strict=True
         ):
-            reduced_space = (
-                subspace.reduced_space
-                if isinstance(subspace, ProxyReducedFunctionSpace)
+            span_space = (
+                subspace.span_space
+                if isinstance(subspace, ProxySpanFunctionSpace)
                 else subspace
             )
             leaf_path = idict({
@@ -2423,14 +2423,14 @@ class MixedFunctionSpace(AbstractFunctionSpace):
             })
             axis_tree = axis_tree.add_subtree(
                 leaf_path,
-                reduced_space.axes.materialize(),
+                span_space.axes.materialize(),
             )
         return axis_tree
 
     @cached_property_until_mesh_topology_changes
     @_dof_dset_cached
     def template_vec(self):
-        if self._is_product_of_reduced_spaces():
+        if self._is_product_of_span_spaces():
             return self.axes.template_vec(())
         return super().template_vec
 
@@ -2687,73 +2687,73 @@ class ProxyFunctionSpace(FunctionSpace):
         return super(ProxyFunctionSpace, self).make_dat(*args, **kwargs)
 
 
-class ProxyReducedFunctionSpace(ProxyFunctionSpace):
-    """Indexed view of an existing ReducedFunctionSpace.
+class ProxySpanFunctionSpace(ProxyFunctionSpace):
+    """Indexed view of an existing SpanFunctionSpace.
 
-    The proxy has its own field/index identity but delegates its reduced basis
-    and algebraic coefficient layout to the original reduced space. In
+    The proxy has its own field/index identity but delegates its span basis
+    and algebraic coefficient layout to the original span space. In
     particular, constructing a mixed product does not copy or revalidate W.
     """
 
-    def __new__(cls, reduced_space, index, parent):
+    def __new__(cls, span_space, index, parent):
         # These proxies are topological spaces. The enclosing mixed
         # WithGeometry wrapper attaches the geometry in the usual way.
         return object.__new__(cls)
 
-    def __init__(self, reduced_space, index, parent):
-        if isinstance(reduced_space, ProxyReducedFunctionSpace):
-            reduced_space = reduced_space.reduced_space
-        if not isinstance(reduced_space, ReducedFunctionSpace):
-            raise TypeError("Expected a ReducedFunctionSpace to proxy.")
+    def __init__(self, span_space, index, parent):
+        if isinstance(span_space, ProxySpanFunctionSpace):
+            span_space = span_space.span_space
+        if not isinstance(span_space, SpanFunctionSpace):
+            raise TypeError("Expected a SpanFunctionSpace to proxy.")
 
         super().__init__(
-            reduced_space.mesh(),
-            reduced_space.ufl_element(),
-            name=reduced_space.name,
+            span_space.mesh(),
+            span_space.ufl_element(),
+            name=span_space.name,
         )
-        self.reduced_space = reduced_space
-        self.function_space = reduced_space.function_space
+        self.span_space = span_space
+        self.function_space = span_space.function_space
         self.index = index
         self.parent = parent
-        self.identifier = "indexed_reduced"
+        self.identifier = "indexed_span"
         self.no_dats = False
 
     @property
     def W(self):
-        return self.reduced_space.W
+        return self.span_space.W
 
     @property
     def coefficient_axis(self):
-        return self.reduced_space.coefficient_axis
+        return self.span_space.coefficient_axis
 
     @property
     def axes(self):
-        return self.reduced_space.axes
+        return self.span_space.axes
 
     @property
     def template_vec(self):
-        return self.reduced_space.template_vec
+        return self.span_space.template_vec
 
     def dim(self):
-        return self.reduced_space.dim()
+        return self.span_space.dim()
 
     def collapse(self):
-        return self.reduced_space
+        return self.span_space
 
     def __eq__(self, other):
         return (
-            isinstance(other, ProxyReducedFunctionSpace)
-            and self.reduced_space is other.reduced_space
+            isinstance(other, ProxySpanFunctionSpace)
+            and self.span_space is other.span_space
             and self.index == other.index
         )
 
     def __hash__(self):
-        return hash((id(self.reduced_space), self.index))
+        return hash((id(self.span_space), self.index))
 
     def __repr__(self):
         return (
-            f"ProxyReducedFunctionSpace(index={self.index}, "
-            f"reduced_space={self.reduced_space!r})"
+            f"ProxySpanFunctionSpace(index={self.index}, "
+            f"span_space={self.span_space!r})"
         )
 
 
@@ -2826,8 +2826,8 @@ def IndexedFunctionSpace(index, space, parent):
     :returns: A new :class:`ProxyFunctionSpace` with index and parent
         set.
     """
-    if isinstance(space, (ReducedFunctionSpace, ProxyReducedFunctionSpace)):
-        new = ProxyReducedFunctionSpace(space, index, parent)
+    if isinstance(space, (SpanFunctionSpace, ProxySpanFunctionSpace)):
+        new = ProxySpanFunctionSpace(space, index, parent)
     elif space.ufl_element().family() == "Real":
         new = RealFunctionSpace(space.mesh(), space.ufl_element(), name=space.name)
     elif len(space.boundary_set) > 0:
